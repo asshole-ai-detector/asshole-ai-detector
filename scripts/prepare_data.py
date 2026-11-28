@@ -1,4 +1,9 @@
-"""CLI entry point: DATA-05 preprocessing with configured DATA-04 split policy."""
+"""CLI entry point: DATA-05 preprocessing with configured DATA-04 split policy.
+
+Add ``--semantic-dedup`` to run the RAG-04 near-duplicate step with Qwen3
+embeddings (needs ``uv sync --group data --group rag``; a GPU is recommended,
+since every cleaned post is embedded).
+"""
 
 import argparse
 import json
@@ -7,6 +12,7 @@ from pathlib import Path
 import yaml
 
 from asshole_ai_detector.data.aita_adapter import HF_REVISION, load_aita_dataset
+from asshole_ai_detector.data.deduplication import semantic_deduplicator
 from asshole_ai_detector.data.pipeline import export_prepared, prepare
 
 
@@ -18,6 +24,11 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--golden-size", type=int, default=None)
     parser.add_argument("--development-size", type=int, default=None)
+    parser.add_argument(
+        "--semantic-dedup",
+        action="store_true",
+        help="Remove semantic near-duplicates (RAG-04) before splitting",
+    )
     args = parser.parse_args()
 
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -35,6 +46,18 @@ def main() -> None:
         else splits["development_size"]
     )
 
+    semantic_dedup = None
+    if args.semantic_dedup:
+        from asshole_ai_detector.rag.embeddings import (
+            EmbeddingConfig,
+            load_qwen3_embedder,
+        )
+
+        embedder = load_qwen3_embedder(EmbeddingConfig.from_mapping(config["rag"]))
+        semantic_dedup = semantic_deduplicator(
+            embedder, threshold=float(splits["near_duplicate_cosine_threshold"])
+        )
+
     train = load_aita_dataset(revision=revision, splits=("train",))
     test = load_aita_dataset(revision=revision, splits=("test",))
     prepared = prepare(
@@ -47,6 +70,7 @@ def main() -> None:
         golden_minimums=splits["golden_candidate_minimums"],
         development_minimums=splits["development_minimums"],
         split_strategy=splits["strategy"],
+        semantic_dedup=semantic_dedup,
     )
     export_prepared(prepared, args.output_dir)
     print(json.dumps(prepared.report, indent=2))

@@ -1,12 +1,13 @@
 """DATA-05: integrate DATA-01..04, preserving exact source provenance.
 
-This exports preliminary pools, not final Golden decisions or semantic scans.
+This exports preliminary pools, not final Golden decisions. The RAG-04 semantic
+near-duplicate step runs only when a ``semantic_dedup`` function is passed.
 """
 
 import json
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,9 @@ from asshole_ai_detector.data.cleaning import (
 from asshole_ai_detector.data.consensus import label_cleaned_case
 from asshole_ai_detector.data.deduplication import (
     DeduplicationResult,
+    SemanticDeduplicationResult,
+    SemanticDeduplicator,
+    check_partition_leakage,
     deduplicate_cases,
 )
 from asshole_ai_detector.data.splits import (
@@ -31,6 +35,7 @@ from asshole_ai_detector.data.splits import (
     SplitManifest,
     SplitResult,
     SplitStrategy,
+    attach_semantic_scan,
     split_cases,
 )
 from asshole_ai_detector.schemas.case import AITACase, NormalizedAITACase
@@ -41,6 +46,7 @@ class PreparedData:
     splits: SplitResult
     golden_sources: dict[str, NormalizedAITACase]
     report: dict[str, Any]
+    semantic: SemanticDeduplicationResult | None = None
 
 
 def _label_rows(
@@ -84,6 +90,7 @@ def prepare(
     golden_minimums: Mapping[str, int] | None = None,
     development_minimums: Mapping[str, int] | None = None,
     split_strategy: SplitStrategy = "provider_test",
+    semantic_dedup: SemanticDeduplicator | None = None,
 ) -> PreparedData:
     """Clean both provider partitions, deduplicate together, then split.
 
@@ -91,6 +98,10 @@ def prepare(
     The CLI explicitly opts into ``combined_stratified`` via configuration.
     Retain ORIGINAL source rows from both provider partitions, because a
     combined Golden pool can contain former train records.
+
+    ``semantic_dedup`` (RAG-04, see ``deduplication.semantic_deduplicator``)
+    removes near-duplicates after exact deduplication and before splitting,
+    preferring original test posts like exact deduplication does.
     """
     cleaning = CleaningReport()
     train_sources: dict[tuple[str, str], NormalizedAITACase] = {}
@@ -109,13 +120,17 @@ def prepare(
     dedup: DeduplicationResult = deduplicate_cases(
         [*train_cases, *test_cases], preferred_ids=test_ids
     )
+    semantic = (
+        semantic_dedup(dedup.cases, test_ids) if semantic_dedup is not None else None
+    )
+    unique_cases = semantic.cases if semantic is not None else dedup.cases
     eligible_test_counts = Counter(
         case.derived_fields.consensus_label
-        for case in dedup.cases
+        for case in unique_cases
         if case.post_id in test_ids
     )
     eligible_combined_counts = Counter(
-        case.derived_fields.consensus_label for case in dedup.cases
+        case.derived_fields.consensus_label for case in unique_cases
     )
     effective_golden_minimums = (
         dict(DEFAULT_GOLDEN_MINIMUMS)
@@ -124,7 +139,7 @@ def prepare(
     )
     try:
         splits = split_cases(
-            dedup.cases,
+            unique_cases,
             test_ids=test_ids,
             source_revision=source_revision,
             golden_size=golden_size,
@@ -141,6 +156,22 @@ def prepare(
             f"Eligible provider-test counts: {dict(sorted(eligible_test_counts.items()))}. "
             "Coordinate allocations with EVAL-01 rather than silently relaxing quotas."
         ) from error
+
+    semantic_report: dict[str, Any] | None = None
+    if semantic is not None:
+        leakage = check_partition_leakage(
+            {
+                "held_out": splits.manifest.held_out_ids,
+                "development": splits.manifest.development_ids,
+                "retrieval": splits.manifest.retrieval_ids,
+            },
+            semantic.pairs,
+        )
+        if leakage["cross_partition_pairs"] or leakage["within_partition_pairs"]:
+            raise ValueError(f"Semantic near-duplicates remain after splitting: {leakage}")
+        # Verified: no near-duplicate group remains among retained partitions.
+        splits = replace(splits, manifest=attach_semantic_scan(splits.manifest, ()))
+        semantic_report = {**semantic.summary(), "leakage_check": leakage}
 
     golden_sources: dict[str, NormalizedAITACase] = {}
     for case in splits.held_out:
@@ -195,10 +226,11 @@ def prepare(
             "eligible_combined_counts": dict(sorted(eligible_combined_counts.items())),
         },
         "manifest_id": splits.manifest.manifest_id,
-        "semantic_near_duplicate_scan": "not_run",
+        "semantic_near_duplicate_scan": "completed" if semantic else "not_run",
+        "semantic_deduplication": semantic_report,
         "golden_selection": "not_run_by_DATA-05",
     }
-    return PreparedData(splits, golden_sources, report)
+    return PreparedData(splits, golden_sources, report, semantic)
 
 
 def _manifest_to_json(manifest: SplitManifest) -> dict[str, Any]:
@@ -261,6 +293,9 @@ def export_prepared(prepared: PreparedData, output_dir: Path) -> None:
     )
     _write_json(output_dir / "split_manifest.json", _manifest_to_json(split.manifest))
     _write_json(output_dir / "preprocessing_report.json", prepared.report)
+    if prepared.semantic is not None:
+        # IDs and similarity scores only; no narratives.
+        _write_json(output_dir / "semantic_duplicates.json", prepared.semantic.details())
 
 
 def _read_jsonl(path: Path, model: type[AITACase] | type[NormalizedAITACase]) -> list:
