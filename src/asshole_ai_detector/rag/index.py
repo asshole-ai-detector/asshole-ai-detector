@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import errno
 import json
 import math
+import os
 import re
+import shutil
 import struct
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
@@ -15,9 +16,9 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from itertools import batched
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from random import Random
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 from typing import TYPE_CHECKING, Any
 
 from asshole_ai_detector.data.pipeline import load_prepared
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
 COLLECTION = "aita-preliminary"
 DIMENSIONS = 1024
 DEFAULT_INDEX_ROOT = Path("artifacts/rag-02")
+COMPLETE_FILE = "complete.json"
+ATTEMPTS_DIRECTORY = "attempts"
 
 
 @dataclass(frozen=True)
@@ -203,6 +206,84 @@ def _client(directory: Path):
     return chromadb.PersistentClient(path=str(directory / "chroma"))
 
 
+class _IncompleteGeneration(FileNotFoundError):
+    """The generation has no atomically published completion record yet."""
+
+
+def _sha256_file(path: Path) -> str:
+    digest = sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _payload_directory(directory: Path, build_id: str) -> Path:
+    """Resolve a completed attempt, while accepting pre-marker RAG-02 generations."""
+    marker_path = directory / COMPLETE_FILE
+    if not marker_path.is_file():
+        if (directory / ATTEMPTS_DIRECTORY).exists():
+            raise _IncompleteGeneration(f"Incomplete index generation: {directory}")
+        return directory
+    marker = json.loads(marker_path.read_bytes())
+    expected_keys = {
+        "build_id",
+        "attempt",
+        "index_manifest_sha256",
+        "build_report_sha256",
+    }
+    if marker.keys() != expected_keys or marker["build_id"] != build_id:
+        raise ValueError("Invalid generation completion record")
+    relative = PurePosixPath(marker["attempt"])
+    if (
+        len(relative.parts) != 2
+        or relative.parts[0] != ATTEMPTS_DIRECTORY
+        or not re.fullmatch(r"\.building-[A-Za-z0-9_-]+", relative.parts[1])
+    ):
+        raise ValueError("Invalid completed attempt path")
+    payload = directory.joinpath(*relative.parts)
+    if not payload.is_dir():
+        raise ValueError("Completed index payload is missing")
+    for filename, field in (
+        ("index_manifest.json", "index_manifest_sha256"),
+        ("build_report.json", "build_report_sha256"),
+    ):
+        if _sha256_file(payload / filename) != marker[field]:
+            raise ValueError(f"Completed {filename} checksum mismatch")
+        if (directory / filename).read_bytes() != (payload / filename).read_bytes():
+            raise ValueError(f"Published {filename} differs from completed attempt")
+    return payload
+
+
+@contextmanager
+def _publication_lock(directory: Path) -> Iterator[None]:
+    """Hold an OS-released, cross-process lock for the short publication step."""
+    lock_path = directory / ".publication.lock"
+    with lock_path.open("a+b") as lock:
+        lock.seek(0, os.SEEK_END)
+        if lock.tell() == 0:
+            lock.write(b"\0")
+            lock.flush()
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def _vector_bytes(vector: Sequence[float]) -> bytes:
     if len(vector) != DIMENSIONS:
         raise ValueError("Expected 1024 dimensions per embedding")
@@ -283,12 +364,13 @@ class OpenedIndex:
     collection: Collection
     manifest: dict
     _offsets: dict[str, int]
+    _case_store: Path
 
     def get_case(self, post_id: str) -> AITACase | None:
         offset = self._offsets.get(post_id)
         if offset is None:
             return None
-        with (self.directory / "cases.jsonl").open("rb") as store:
+        with self._case_store.open("rb") as store:
             store.seek(offset)
             case = AITACase.model_validate_json(store.readline())
         if case.post_id != post_id:
@@ -298,16 +380,17 @@ class OpenedIndex:
 
 @contextmanager
 def _verified(directory: Path, inputs: _BuildInputs) -> Iterator[OpenedIndex]:
-    manifest = json.loads((directory / "index_manifest.json").read_bytes())
+    payload = _payload_directory(directory, inputs.build_id)
+    manifest = json.loads((payload / "index_manifest.json").read_bytes())
     if manifest["build_id"] != inputs.build_id or manifest["inputs"] != inputs.identity:
         raise ValueError("Index manifest differs from current split or configuration")
-    report = json.loads((directory / "build_report.json").read_bytes())
+    report = json.loads((payload / "build_report.json").read_bytes())
     if report != {"build_id": inputs.build_id, **inputs.report} or any(
         manifest[k] != inputs.report[k] for k in ("indexed_cases", "per_top_verdict")
     ):
         raise ValueError("Index counts or report disagree with verified inputs")
     offsets = {}
-    with (directory / "cases.jsonl").open("rb") as store:
+    with (payload / "cases.jsonl").open("rb") as store:
         for case in inputs.cases:
             offsets[case.post_id] = store.tell()
             if store.readline() != _case_line(case):
@@ -316,12 +399,58 @@ def _verified(directory: Path, inputs: _BuildInputs) -> Iterator[OpenedIndex]:
                 )
         if store.read(1):
             raise ValueError("Unexpected extra case-store entries")
-    if not (directory / "chroma" / "chroma.sqlite3").is_file():
+    if not (payload / "chroma" / "chroma.sqlite3").is_file():
         raise ValueError("Missing persistent Chroma database")
-    with _client(directory) as client:
+    with _client(payload) as client:
         collection = client.get_collection(COLLECTION, embedding_function=None)
         _check_collection(collection, inputs, manifest["vectors_sha256"])
-        yield OpenedIndex(directory, collection, manifest, offsets)
+        yield OpenedIndex(
+            directory, collection, manifest, offsets, payload / "cases.jsonl"
+        )
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _publish_attempt(destination: Path, attempt: Path, inputs: _BuildInputs) -> bool:
+    """Publish a verified attempt once. Return false if another writer won."""
+    with _publication_lock(destination):
+        if (destination / COMPLETE_FILE).exists():
+            return False
+
+        token = attempt.name.removeprefix(".building-")
+        for filename in ("index_manifest.json", "build_report.json"):
+            temporary = destination / f".{filename}.{token}"
+            shutil.copyfile(attempt / filename, temporary)
+            os.replace(temporary, destination / filename)
+        marker = {
+            "build_id": inputs.build_id,
+            "attempt": (PurePosixPath(ATTEMPTS_DIRECTORY) / attempt.name).as_posix(),
+            "index_manifest_sha256": _sha256_file(attempt / "index_manifest.json"),
+            "build_report_sha256": _sha256_file(attempt / "build_report.json"),
+        }
+        temporary_marker = destination / f".{COMPLETE_FILE}.{token}"
+        _write_json(temporary_marker, marker)
+        os.replace(temporary_marker, destination / COMPLETE_FILE)
+        return True
+
+
+def _cleanup_attempt(attempt: Path) -> None:
+    """Best-effort cleanup of only the private attempt owned by this caller."""
+    try:
+        shutil.rmtree(attempt)
+    except OSError:
+        # Chroma may retain SQLite handles on Windows. An unpublished attempt is
+        # harmless and is intentionally preserved rather than masking the build error.
+        return
+    attempts = attempt.parent
+    destination = attempts.parent
+    for empty in (attempts, destination):
+        try:
+            empty.rmdir()
+        except OSError:
+            break
 
 
 def build_index(
@@ -337,13 +466,19 @@ def build_index(
     inputs = _inputs(prepared_dir, embedding_config, sampling, expected_source)
     destination = index_root / inputs.build_id
     if destination.exists():
-        with _verified(destination, inputs):
-            return destination
+        try:
+            with _verified(destination, inputs):
+                return destination
+        except _IncompleteGeneration:
+            pass
     index_root.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".building-", dir=index_root) as temp:
-        stage = Path(temp) / "generation"
-        stage.mkdir()
-        vector_digest = _populate(stage, inputs, embedding_config, load_embedder)
+    attempts = destination / ATTEMPTS_DIRECTORY
+    attempts.mkdir(parents=True, exist_ok=True)
+    attempt = Path(mkdtemp(prefix=".building-", dir=attempts))
+    published = False
+    cleanup_attempt = True
+    try:
+        vector_digest = _populate(attempt, inputs, embedding_config, load_embedder)
         manifest = {
             "build_id": inputs.build_id,
             "inputs": inputs.identity,
@@ -358,19 +493,18 @@ def build_index(
             ("index_manifest.json", manifest),
             ("build_report.json", report),
         ):
-            (stage / name).write_text(
-                json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
-        with _verified(stage, inputs):
+            _write_json(attempt / name, data)
+        with _verified(attempt, inputs):
             pass
-        try:
-            stage.rename(destination)
-        except OSError as error:
-            if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
-                raise
-            # Another builder published the same generation while ours was staging.
+        cleanup_attempt = False
+        published = _publish_attempt(destination, attempt, inputs)
+        if not published:
+            cleanup_attempt = True
             with _verified(destination, inputs):
                 pass
+    finally:
+        if cleanup_attempt:
+            _cleanup_attempt(attempt)
     return destination
 
 

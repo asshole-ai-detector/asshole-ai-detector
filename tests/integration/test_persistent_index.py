@@ -1,6 +1,8 @@
 """Real on-disk Chroma, synthetic DATA-05 records, no external models or data."""
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 from dataclasses import replace
@@ -77,6 +79,11 @@ def never_load(config):
     raise AssertionError("Unexpected embedder load")
 
 
+def completed_payload(generation):
+    marker = json.loads((generation / "complete.json").read_text())
+    return generation.joinpath(*Path(marker["attempt"]).parts)
+
+
 @pytest.mark.parametrize("strategy", ["combined_stratified", "provider_test"])
 def test_persistence_metadata_case_lookup_and_idempotency(tmp_path, strategy):
     data, root = tmp_path / "prepared", tmp_path / "index"
@@ -95,6 +102,7 @@ def test_persistence_metadata_case_lookup_and_idempotency(tmp_path, strategy):
     assert list(root.iterdir()) == [generation]
     expected = {c.post_id: c for c in prepared.splits.retrieval}
     with open_index(data, root, embedding_config=CONFIG) as index:
+        assert index.directory == generation
         records = index.collection.get(include=["embeddings", "metadatas"])
         assert index.collection.count() == len(set(records["ids"])) == len(expected)
         assert set(records["ids"]) == manifest.retrieval_ids
@@ -350,14 +358,16 @@ def test_interrupted_build_and_retry_preserve_other_artifacts(tmp_path):
         "swapped_vector",
         "report",
         "identity",
+        "completion",
     ],
 )
 def test_reopen_and_rebuild_refuse_damaged_generation(tmp_path, damage):
     data, root = tmp_path / "data", tmp_path / "index"
     export(data)
     generation = build(data, root)
+    payload = completed_payload(generation)
     if damage in ("case", "extra_case", "missing_case"):
-        path = generation / "cases.jsonl"
+        path = payload / "cases.jsonl"
         lines = path.read_bytes().splitlines(keepends=True)
         if damage == "case":
             lines[0] = lines[0].replace(b"opinion", b"advice")
@@ -366,15 +376,18 @@ def test_reopen_and_rebuild_refuse_damaged_generation(tmp_path, damage):
         else:
             lines.pop()
         path.write_bytes(b"".join(lines))
-    elif damage in ("identity", "report"):
-        path = generation / (
-            "index_manifest.json" if damage == "identity" else "build_report.json"
-        )
+    elif damage in ("identity", "report", "completion"):
+        names = {
+            "identity": "index_manifest.json",
+            "report": "build_report.json",
+            "completion": "complete.json",
+        }
+        path = generation / names[damage]
         obj = json.loads(path.read_text())
         obj["build_id"] = "stale"
         path.write_text(json.dumps(obj))
     else:
-        with chromadb.PersistentClient(path=str(generation / "chroma")) as client:
+        with chromadb.PersistentClient(path=str(payload / "chroma")) as client:
             collection = client.get_collection(COLLECTION, embedding_function=None)
             key = collection.get(limit=1)["ids"][0]
             vector = [[1.0] + [0.0] * 1023]
@@ -399,6 +412,94 @@ def test_empty_retrieval_partition_can_be_opened(tmp_path):
     with open_index(data, root, embedding_config=CONFIG) as index:
         assert index.collection.count() == 0
         assert index.get_case("case00") is None
+
+
+def test_pre_marker_generation_layout_remains_readable(tmp_path):
+    data, root, legacy_root = (
+        tmp_path / "data",
+        tmp_path / "index",
+        tmp_path / "legacy-index",
+    )
+    export(data)
+    generation = build(data, root)
+    legacy = legacy_root / generation.name
+    shutil.copytree(completed_payload(generation), legacy)
+
+    with open_index(data, legacy_root, embedding_config=CONFIG) as index:
+        assert index.collection.count() == 15
+        assert index.directory == legacy
+    assert (
+        build_index(
+            data, legacy_root, embedding_config=CONFIG, load_embedder=never_load
+        )
+        == legacy
+    )
+
+
+@pytest.mark.parametrize("interrupted_target", ["build_report.json", "complete.json"])
+def test_interrupted_publication_is_rejected_and_retry_succeeds(
+    tmp_path, monkeypatch, interrupted_target
+):
+    data, root = tmp_path / "data", tmp_path / "index"
+    export(data)
+    replace = os.replace
+    interrupted = False
+
+    def interrupt_publication(source, destination):
+        nonlocal interrupted
+        if Path(destination).name == interrupted_target and not interrupted:
+            interrupted = True
+            raise OSError("simulated publication interruption")
+        replace(source, destination)
+
+    monkeypatch.setattr(
+        "asshole_ai_detector.rag.index.os.replace", interrupt_publication
+    )
+    with pytest.raises(OSError, match="publication interruption"):
+        build(data, root)
+    [incomplete] = root.iterdir()
+    assert (incomplete / "index_manifest.json").is_file()
+    assert not (incomplete / "complete.json").exists()
+    assert any((incomplete / "attempts").iterdir())
+    with (
+        pytest.raises(FileNotFoundError),
+        open_index(data, root, embedding_config=CONFIG),
+    ):
+        pass
+
+    monkeypatch.undo()
+    assert build(data, root) == incomplete
+    with open_index(data, root, embedding_config=CONFIG) as index:
+        assert index.collection.count() == 15
+
+
+@pytest.mark.parametrize("damage", ["missing_case_store", "damaged_manifest"])
+def test_incomplete_or_damaged_pre_marker_layout_is_rejected(tmp_path, damage):
+    data, root, legacy_root = (
+        tmp_path / "data",
+        tmp_path / "index",
+        tmp_path / "legacy-index",
+    )
+    export(data)
+    generation = build(data, root)
+    legacy = legacy_root / generation.name
+    shutil.copytree(completed_payload(generation), legacy)
+    if damage == "missing_case_store":
+        (legacy / "cases.jsonl").unlink()
+    else:
+        manifest = json.loads((legacy / "index_manifest.json").read_text())
+        manifest["build_id"] = "damaged"
+        (legacy / "index_manifest.json").write_text(json.dumps(manifest))
+
+    with (
+        pytest.raises((FileNotFoundError, ValueError)),
+        open_index(data, legacy_root, embedding_config=CONFIG),
+    ):
+        pass
+    with pytest.raises((FileNotFoundError, ValueError)):
+        build_index(
+            data, legacy_root, embedding_config=CONFIG, load_embedder=never_load
+        )
 
 
 def test_concurrent_builders_publish_one_complete_generation(tmp_path):
@@ -500,7 +601,8 @@ def test_process_death_leaves_only_unpublished_staging_and_retry_succeeds(tmp_pa
         process.join()
         pytest.fail("Interrupted builder timed out")
     assert process.exitcode == 23
-    [abandoned] = root.iterdir()
+    [incomplete] = root.iterdir()
+    [abandoned] = (incomplete / "attempts").iterdir()
     assert abandoned.name.startswith(".building-")
     with (
         pytest.raises(FileNotFoundError),
@@ -508,40 +610,46 @@ def test_process_death_leaves_only_unpublished_staging_and_retry_succeeds(tmp_pa
     ):
         pass
     generation = build(data, root)
-    assert set(root.iterdir()) == {abandoned, generation}
+    assert generation == incomplete
+    assert abandoned.exists()
     with open_index(data, root, embedding_config=CONFIG) as index:
         assert index.collection.count() == 15
 
 
 def _publish_and_record(data, root, ready, receipt):
-    """Synchronize real rename calls and identify each process's staged generation."""
-    from hashlib import sha256
+    """Force two processes to finish independent embeddings before publication."""
     from unittest.mock import patch
 
-    rename = Path.rename
-    attempt = {}
+    class SynchronizedEncoder(TestEncoder):
+        def __init__(self, config):
+            ready.wait(timeout=30)
+            super().__init__(config)
 
-    def synchronized_rename(stage, destination):
-        attempt["inode"] = stage.stat().st_ino
-        attempt["manifest"] = sha256(
-            (stage / "index_manifest.json").read_bytes()
-        ).hexdigest()
-        ready.wait(timeout=30)
-        try:
-            return rename(stage, destination)
-        except OSError as error:
-            attempt["errno"] = error.errno
-            raise
+    replace = os.replace
+    publication = {}
 
-    with patch.object(Path, "rename", synchronized_rename):
-        generation = build(data, root)
-    receipt.write_text(json.dumps({**attempt, "generation": generation.name}))
+    def record_publication(source, destination):
+        replace(source, destination)
+        if Path(destination).name == "complete.json":
+            publication["marker"] = Path(destination).read_text()
+
+    with patch("asshole_ai_detector.rag.index.os.replace", record_publication):
+        generation = build_index(
+            data, root, embedding_config=CONFIG, load_embedder=SynchronizedEncoder
+        )
+    receipt.write_text(
+        json.dumps(
+            {
+                "generation": generation.name,
+                "marker": (generation / "complete.json").read_text(),
+                "published_marker": publication.get("marker"),
+            }
+        )
+    )
 
 
 def test_independent_processes_preserve_first_published_generation(tmp_path):
-    import errno
     import multiprocessing
-    from hashlib import sha256
 
     data, root = tmp_path / "data", tmp_path / "index"
     prepared = export(data)
@@ -565,18 +673,74 @@ def test_independent_processes_preserve_first_published_generation(tmp_path):
                 writer.join()
 
     attempts = [json.loads(path.read_text()) for path in receipts]
-    [winner] = [a for a in attempts if "errno" not in a]
-    [loser] = [a for a in attempts if "errno" in a]
-    assert loser["errno"] in (errno.EEXIST, errno.ENOTEMPTY)
-    assert loser["inode"] != winner["inode"]
     [published] = root.iterdir()
-    assert published.name == winner["generation"] == loser["generation"]
-    assert published.stat().st_ino == winner["inode"]
-    assert (
-        sha256((published / "index_manifest.json").read_bytes()).hexdigest()
-        == winner["manifest"]
-    )
+    assert {a["generation"] for a in attempts} == {published.name}
+    assert len({a["marker"] for a in attempts}) == 1
+    [winner] = [a for a in attempts if a["published_marker"] is not None]
+    assert winner["published_marker"] == winner["marker"]
+    marker_before = (published / "complete.json").read_bytes()
+    build_index(data, root, embedding_config=CONFIG, load_embedder=never_load)
+    assert (published / "complete.json").read_bytes() == marker_before
     with open_index(data, root, embedding_config=CONFIG) as index:
         assert (
             set(index.collection.get()["ids"]) == prepared.splits.manifest.retrieval_ids
         )
+
+
+@pytest.mark.parametrize("locked_cleanup", [False, True])
+def test_losing_attempt_cleanup_does_not_mask_invalid_winner(
+    tmp_path, monkeypatch, locked_cleanup
+):
+    data, root = tmp_path / "data", tmp_path / "index"
+    export(data)
+
+    def invalid_winner(destination, attempt, inputs):
+        (destination / "complete.json").write_text("{}")
+        return False
+
+    monkeypatch.setattr(
+        "asshole_ai_detector.rag.index._publish_attempt", invalid_winner
+    )
+    if locked_cleanup:
+
+        def locked(path):
+            raise PermissionError("simulated locked Chroma files")
+
+        monkeypatch.setattr("asshole_ai_detector.rag.index.shutil.rmtree", locked)
+
+    with pytest.raises(ValueError, match="Invalid generation completion record"):
+        build(data, root)
+
+    [generation] = root.iterdir()
+    attempts = generation / "attempts"
+    if locked_cleanup:
+        assert any(attempts.iterdir())
+    else:
+        assert not attempts.exists()
+
+
+def test_locked_failed_attempt_is_ignored_and_retry_succeeds(tmp_path, monkeypatch):
+    data, root = tmp_path / "data", tmp_path / "index"
+    export(data)
+
+    class Broken(TestEncoder):
+        def embed_documents(self, cases):
+            raise RuntimeError("failed build")
+
+    def locked_cleanup(path):
+        raise PermissionError("simulated locked Chroma files")
+
+    monkeypatch.setattr("asshole_ai_detector.rag.index.shutil.rmtree", locked_cleanup)
+    with pytest.raises(RuntimeError, match="failed build"):
+        build_index(data, root, embedding_config=CONFIG, load_embedder=Broken)
+    with (
+        pytest.raises(FileNotFoundError),
+        open_index(data, root, embedding_config=CONFIG),
+    ):
+        pass
+
+    monkeypatch.undo()
+    generation = build(data, root)
+    assert completed_payload(generation).is_dir()
+    with open_index(data, root, embedding_config=CONFIG) as index:
+        assert index.collection.count() == 15
