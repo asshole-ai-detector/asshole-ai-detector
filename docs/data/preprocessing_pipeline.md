@@ -74,7 +74,7 @@ A blank missing-context nomination set gives a **preliminary shortage**. EVAL-01
 - RAG-02 must rebuild/version the ChromaDB index from **new** `rag_candidates.jsonl` and use the matching split manifest; do not keep vectors from an old partition where they may now belong to Golden/dev.
 - RAG-03's retrieval interface is unchanged; point it at the rebuilt RAG-02 index and case store.
 - CLF-01/CLF-02 currently train on Scruples, so their initial training code does not change. If any model is trained or tuned on AITA, **exclude both Golden and development from fitting** and use development for tuning only.
-- RAG-04 must run semantic near-duplicate leakage checking on the updated partitions. `semantic_groups=None` means **not yet scanned**, never 'clean'. Fix cross-partition near-duplicates before freezing the evaluation assets.
+- RAG-04 semantic near-duplicate removal runs with `scripts/prepare_data.py --semantic-dedup` (see `docs/data/semantic_deduplication.md`). Without it, `semantic_groups=None` means **not yet scanned**, never 'clean'. Freeze evaluation assets only from a run with the semantic step.
 - Golden cases must never enter training, threshold tuning, or RAG indexing; development cases must never enter training or RAG indexing. Selection from the same source corpus does not by itself guarantee semantic isolation.
 
 **Privacy:** Original Reddit narratives and provisional evaluation metadata are private working artifacts. Keep everything in Git-ignored `artifacts/`; never commit datasets, indexes, model checkpoints, secrets or review assignments.
