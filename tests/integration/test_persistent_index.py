@@ -253,7 +253,14 @@ def test_invalid_embedder_never_publishes(tmp_path, error):
 
     with pytest.raises(ValueError):
         build_index(data, root, embedding_config=CONFIG, load_embedder=Broken)
-    assert list(root.iterdir()) == []
+    assert all(
+        not (generation / "complete.json").exists() for generation in root.iterdir()
+    )
+    with (
+        pytest.raises(FileNotFoundError),
+        open_index(data, root, embedding_config=CONFIG),
+    ):
+        pass
 
 
 @pytest.mark.parametrize(
@@ -329,6 +336,8 @@ def test_interrupted_build_and_retry_preserve_other_artifacts(tmp_path):
     unrelated = root / "unrelated"
     unrelated.write_text("local reference")
     previous = build(data, root, sampling=SamplingConfig(seed=9))
+    previous_marker = (previous / "complete.json").read_bytes()
+    previous_manifest = (previous / "index_manifest.json").read_bytes()
 
     class FailAfterBatch(TestEncoder):
         calls = 0
@@ -341,8 +350,33 @@ def test_interrupted_build_and_retry_preserve_other_artifacts(tmp_path):
 
     with pytest.raises(RuntimeError, match="interrupted"):
         build_index(data, root, embedding_config=CONFIG, load_embedder=FailAfterBatch)
-    assert set(root.iterdir()) == {previous, unrelated}
-    assert build(data, root) != previous
+    unpublished = set(root.iterdir()) - {previous, unrelated}
+    assert len(unpublished) <= 1
+    assert all(
+        not (generation / "complete.json").exists() for generation in unpublished
+    )
+    with (
+        pytest.raises(FileNotFoundError),
+        open_index(data, root, embedding_config=CONFIG),
+    ):
+        pass
+    assert (previous / "complete.json").read_bytes() == previous_marker
+    assert (previous / "index_manifest.json").read_bytes() == previous_manifest
+    with open_index(
+        data, root, embedding_config=CONFIG, sampling=SamplingConfig(seed=9)
+    ) as index:
+        assert index.directory == previous
+        assert index.collection.count() == 15
+    retried = build(data, root)
+    assert retried != previous
+    leftovers = set(root.iterdir()) - {previous, unrelated, retried}
+    assert leftovers <= unpublished
+    assert all(not (generation / "complete.json").exists() for generation in leftovers)
+    with open_index(data, root, embedding_config=CONFIG) as index:
+        assert index.directory == retried
+        assert index.collection.count() == 15
+    assert (previous / "complete.json").read_bytes() == previous_marker
+    assert (previous / "index_manifest.json").read_bytes() == previous_manifest
     assert unrelated.read_text() == "local reference"
 
 
@@ -713,10 +747,20 @@ def test_losing_attempt_cleanup_does_not_mask_invalid_winner(
 
     [generation] = root.iterdir()
     attempts = generation / "attempts"
+    assert (generation / "complete.json").read_text() == "{}"
+    with (
+        pytest.raises(ValueError, match="Invalid generation completion record"),
+        open_index(data, root, embedding_config=CONFIG),
+    ):
+        pass
     if locked_cleanup:
         assert any(attempts.iterdir())
-    else:
+    elif os.name != "nt":
         assert not attempts.exists()
+    if attempts.exists():
+        assert all(
+            not (attempt / "complete.json").exists() for attempt in attempts.iterdir()
+        )
 
 
 def test_locked_failed_attempt_is_ignored_and_retry_succeeds(tmp_path, monkeypatch):
