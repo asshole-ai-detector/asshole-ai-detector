@@ -328,3 +328,39 @@ def test_query_is_normalized():
 
     assert received_queries == ["a family conflict"]
     assert index.last_query["include"] == ["distances"]
+
+
+def test_tiny_negative_cosine_distance_is_clamped():
+    """Floating-point noise around zero must not break exact matches."""
+
+    index = FakeIndex(
+        ids=["post-1"],
+        distances=[-1.3e-6],
+    )
+
+    results = retrieve_dense(
+        "A disagreement",
+        embed_query=fake_embedding,
+        index=index,
+        get_case=lambda post_id: make_case(post_id),
+    )
+
+    assert len(results) == 1
+    assert results[0].cosine_distance == 0.0
+
+
+def test_significantly_negative_cosine_distance_is_rejected():
+    """A genuinely invalid negative distance must still fail."""
+
+    index = FakeIndex(
+        ids=["post-1"],
+        distances=[-1e-4],
+    )
+
+    with pytest.raises(ValueError, match="Invalid cosine distance"):
+        retrieve_dense(
+            "A disagreement",
+            embed_query=fake_embedding,
+            index=index,
+            get_case=lambda post_id: make_case(post_id),
+        )

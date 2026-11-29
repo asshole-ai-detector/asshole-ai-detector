@@ -10,6 +10,7 @@ from asshole_ai_detector.schemas.case import AITACase
 
 EMBEDDING_DIMENSIONS = 1024
 DEFAULT_TOP_K = 30
+COSINE_DISTANCE_TOLERANCE = 1e-5
 
 
 class VectorIndex(Protocol):
@@ -113,8 +114,11 @@ def retrieve_dense(
     for post_id, raw_distance in zip(ids, distances, strict=True):
         distance = float(raw_distance)
 
-        if not isfinite(distance) or distance < 0:
+        if not isfinite(distance) or distance < -COSINE_DISTANCE_TOLERANCE:
             raise ValueError("Invalid cosine distance from index")
+
+        # ChromaDB may return tiny negative values due to float rounding.
+        distance = max(distance, 0.0)
 
         case = get_case(post_id)
 
