@@ -34,14 +34,14 @@ jobs:
         run: uv sync --frozen --group index
 
       - name: Lint
-        run: uv run --frozen --group index ruff check .
+        run: uv run --no-sync ruff check .
 
-      # Uncomment if you use ruff format:
+      # Enable after the one-time formatting PR is merged:
       # - name: Format check
-      #   run: uv run --frozen --group index ruff format --check .
+      #   run: uv run --no-sync ruff format --check .
 
       - name: Test
-        run: uv run --frozen --group index pytest -q
+        run: uv run --no-sync pytest -q
 
   # Windows only runs the persistent-index tests (file locking differs from Linux).
   # Uses synthetic data and embeddings; no model downloads or full data processing.
@@ -62,7 +62,7 @@ jobs:
         run: uv sync --frozen --group index
 
       - name: Test persistent ChromaDB index
-        run: uv run --frozen --group index pytest tests/integration/test_persistent_index.py -q
+        run: uv run --no-sync pytest tests/integration/test_persistent_index.py -q
 
       - name: Test persistent index demo
-        run: uv run --frozen --group index python scripts/demo_index.py
+        run: uv run --no-sync python scripts/demo_index.py
