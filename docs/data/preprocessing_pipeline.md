@@ -29,7 +29,7 @@ To preserve legacy behavior, callers of `split_cases()` or `prepare()` that omit
 uv sync --group data
 uv run pytest
 uv run ruff check .
-uv run python scripts/prepare_data.py --output-dir artifacts/data-combined-v1
+uv run python scripts/prepare_data.py --output-dir artifacts/data-combined-v2
 ```
 
 On Windows PowerShell, run the final command on one line. The output folder must be empty or absent. **Never overwrite or mix older partitions with a new run**. Use `--config`, `--seed`, `--golden-size` or `--development-size` only when intentionally changing the experiment configuration.
@@ -57,7 +57,7 @@ from asshole_ai_detector.evaluation.golden_selection import select_golden_candid
 from asshole_ai_detector.evaluation.golden_annotation_prep import prepare_annotation_records
 from asshole_ai_detector.evaluation.golden_validation import validate_golden_selection
 
-prepared = load_prepared(Path("artifacts/data-combined-v1"))
+prepared = load_prepared(Path("artifacts/data-combined-v2"))
 selection = select_golden_candidates(
     prepared.splits,
     missing_context_review_ids=set(),  # coordinator adds real nominations
