@@ -11,6 +11,8 @@ from asshole_ai_detector.data.pipeline import (
     load_prepared,
     prepare,
 )
+from asshole_ai_detector.evaluation.golden_selection import select_golden_candidates
+from asshole_ai_detector.evaluation.golden_validation import validate_golden_selection
 
 
 def story(topic: str) -> str:
@@ -198,6 +200,50 @@ def test_combined_golden_keeps_original_train_source(tmp_path) -> None:
     assert reloaded.golden_sources == prepared.golden_sources
 
 
+
+def test_combined_stratified_export_to_eval01_selection(tmp_path) -> None:
+    train, test = sample_rows()
+    prepared = prepare(
+        train,
+        test,
+        source_revision="synthetic-test-revision",
+        golden_size=3,
+        development_size=1,
+        golden_minimums={"NTA": 3},
+        development_minimums={},
+        split_strategy="combined_stratified",
+        seed=42,
+    )
+
+    output = tmp_path / "combined_eval01"
+    export_prepared(prepared, output)
+    reloaded = load_prepared(output, strict=True)
+    split = reloaded.splits
+    manifest = split.manifest
+
+    assert manifest.strategy == "combined_stratified"
+    assert manifest.manifest_id == prepared.splits.manifest.manifest_id
+
+    selection = select_golden_candidates(
+        split, missing_context_review_ids=set(), seed=42
+    )
+    report = validate_golden_selection(selection, manifest=manifest)
+
+    assert report.errors == ()
+    assert selection.manifest_id == manifest.manifest_id
+    assert selection.source_revision == manifest.source_revision
+    assert selection.selected_counts["NTA"] == 3
+    assert selection.shortages["missing_context"] == 20
+
+    selected_ids = {candidate.case_id for candidate in selection.selected}
+    assert selected_ids <= manifest.held_out_ids
+    assert selected_ids.isdisjoint(manifest.development_ids)
+    assert selected_ids.isdisjoint(manifest.retrieval_ids)
+
+    assert "Semantic duplicate scan not verified" in report.warnings
+    assert "Selection has category shortages" in report.warnings
+
+
 def test_combined_fails_on_impossible_rare_class_quota() -> None:
     train, test = sample_rows()
     with pytest.raises(ValueError, match="Eligible combined counts"):
@@ -229,7 +275,6 @@ def test_duplicate_provider_id_prefers_original_test_source_row() -> None:
         for comment in prepared.golden_sources["shared"].comments
     )
     assert "trainonly" in prepared.golden_sources
-
 
 def test_strict_verification_is_opt_in_for_historical_exports(tmp_path):
     prepared = run_test_pipeline()
