@@ -788,3 +788,17 @@ def test_locked_failed_attempt_is_ignored_and_retry_succeeds(tmp_path, monkeypat
     assert completed_payload(generation).is_dir()
     with open_index(data, root, embedding_config=CONFIG) as index:
         assert index.collection.count() == 15
+
+def test_incomplete_generation_without_attempts_is_rejected(tmp_path):
+    from asshole_ai_detector.rag.index import (
+        _IncompleteGeneration,
+        _payload_directory,
+    )
+
+    directory = tmp_path / "build123"
+    directory.mkdir()
+
+    # Simulate another builder creating the generation directory
+    # before its attempts/ subdirectory exists.
+    with pytest.raises(_IncompleteGeneration):
+        _payload_directory(directory, "build123")

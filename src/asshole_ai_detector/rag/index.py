@@ -222,7 +222,10 @@ def _payload_directory(directory: Path, build_id: str) -> Path:
     """Resolve a completed attempt, while accepting pre-marker RAG-02 generations."""
     marker_path = directory / COMPLETE_FILE
     if not marker_path.is_file():
-        if (directory / ATTEMPTS_DIRECTORY).exists():
+        if (
+            (directory / ATTEMPTS_DIRECTORY).exists()
+            or not (directory / "index_manifest.json").is_file()
+        ):
             raise _IncompleteGeneration(f"Incomplete index generation: {directory}")
         return directory
     marker = json.loads(marker_path.read_bytes())
