@@ -1,11 +1,18 @@
-"""RAG-04: validate the near-duplicate threshold on development pairs (Section 3.6).
+"""RAG-04: validate the near-duplicate threshold on reviewed development pairs.
 
-Run after ``scripts/prepare_data.py``; reads only the development partition:
-    uv sync --group data --group rag
-    uv run python scripts/validate_semantic_threshold.py --data-dir artifacts/data
+Use a preprocessing run WITHOUT ``--semantic-dedup`` (otherwise the check is
+circular). Needs ``uv sync --group data --group rag``.
 
-Writes ``semantic_threshold_validation.json`` (post IDs and scores only) next to
-the data and prints the summary.
+1. Build candidate pairs (PRIVATE file with narratives, for reviewers):
+       uv run python scripts/validate_semantic_threshold.py candidates \
+           --data-dir artifacts/data-exact --review artifacts/semantic_review.json
+2. Label every pair in the review file "duplicate" or "not_duplicate".
+3. Evaluate the threshold on the labelled pairs:
+       uv run python scripts/validate_semantic_threshold.py evaluate \
+           --data-dir artifacts/data-exact --review artifacts/semantic_review.json
+
+Step 3 writes ``semantic_threshold_validation.json`` (IDs, labels and scores
+only) into the data folder and prints the summary.
 """
 
 import argparse
@@ -15,36 +22,62 @@ from pathlib import Path
 import yaml
 
 from asshole_ai_detector.data.pipeline import load_prepared
-from asshole_ai_detector.data.semantic_validation import validate_threshold
+from asshole_ai_detector.data.semantic_validation import (
+    DEFAULT_SAMPLE_SIZE,
+    build_review_candidates,
+    ensure_not_semantically_filtered,
+    evaluate_reviewed_pairs,
+)
 from asshole_ai_detector.rag.embeddings import EmbeddingConfig, load_qwen3_embedder
+
+
+def _write_new(path: Path, data: dict) -> None:
+    if path.exists():
+        raise FileExistsError(f"{path} already exists; move it before re-running")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", "utf-8")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="RAG-04 threshold validation")
+    parser.add_argument("step", choices=("candidates", "evaluate"))
     parser.add_argument("--config", type=Path, default=Path("configs/default.yaml"))
-    parser.add_argument("--data-dir", type=Path, default=Path("artifacts/data"))
+    parser.add_argument("--data-dir", type=Path, default=Path("artifacts/data-exact"))
+    parser.add_argument(
+        "--review", type=Path, default=Path("artifacts/semantic_review.json")
+    )
+    parser.add_argument("--sample-size", type=int, default=DEFAULT_SAMPLE_SIZE)
     parser.add_argument("--threshold", type=float, default=None)
-    parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
 
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    prepared = load_prepared(args.data_dir)
+    ensure_not_semantically_filtered(prepared.report)
+    development = prepared.splits.development
+    embedder = load_qwen3_embedder(EmbeddingConfig.from_mapping(config["rag"]))
+
+    if args.step == "candidates":
+        review = build_review_candidates(
+            development,
+            embedder,
+            sample_size=args.sample_size,
+            seed=config["project"]["seed"],
+        )
+        _write_new(args.review, review)
+        print(f"{len(review['candidates'])} pairs to label in: {args.review}")
+        print("PRIVATE: contains narratives; keep it out of Git.")
+        return
+
     threshold = (
         args.threshold
         if args.threshold is not None
         else float(config["splits"]["near_duplicate_cosine_threshold"])
     )
-    seed = args.seed if args.seed is not None else config["project"]["seed"]
-
+    review = json.loads(args.review.read_text(encoding="utf-8"))
+    result = evaluate_reviewed_pairs(review, development, embedder, threshold=threshold)
     output = args.data_dir / "semantic_threshold_validation.json"
-    if output.exists():
-        raise FileExistsError(f"{output} already exists; move it before re-running")
-    development = load_prepared(args.data_dir).splits.development
-    embedder = load_qwen3_embedder(EmbeddingConfig.from_mapping(config["rag"]))
-    result = validate_threshold(development, embedder, threshold=threshold, seed=seed)
-    output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-
-    summary = {k: v for k, v in result.items() if not k.endswith("_pairs")}
-    print(json.dumps(summary, indent=2))
+    _write_new(output, result)
+    print(json.dumps({k: v for k, v in result.items() if k != "pairs"}, indent=2))
     print(f"\nFull results saved to: {output}")
 
 

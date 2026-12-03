@@ -229,6 +229,38 @@ def _check_vectors(vectors: Sequence[Sequence[float]]) -> list[list[float]]:
     return rows
 
 
+def _as_matrix(vectors: Any) -> Any:
+    """One compact float64 NumPy matrix (rows = vectors), or lists without NumPy.
+
+    NumPy (installed with the ``rag`` group) keeps ~48,000 x 1,024 vectors in
+    about 400 MB; plain Python lists would need several GB.
+    """
+    try:
+        import numpy as np
+    except ImportError:  # pragma: no cover - depends on the environment
+        return _check_vectors(vectors)
+    if len(vectors) == 0:
+        return np.zeros((0, 0))
+    try:
+        matrix = np.asarray(vectors, dtype=np.float64)
+    except ValueError as error:
+        raise ValueError("All vectors must have the same number of dimensions") from error
+    if matrix.ndim != 2:
+        raise ValueError("All vectors must have the same number of dimensions")
+    norms = np.linalg.norm(matrix, axis=1)
+    if not np.all(np.isfinite(norms)) or np.any(np.abs(norms - 1) > _NORM_TOLERANCE):
+        raise ValueError("Vectors must be L2-normalized (use the shared Embedder)")
+    return matrix
+
+
+def _dot(left: Sequence[float], right: Sequence[float]) -> float:
+    try:
+        import numpy as np
+    except ImportError:  # pragma: no cover - depends on the environment
+        return sum(a * b for a, b in zip(left, right, strict=True))
+    return float(np.dot(left, right))
+
+
 def _check_threshold(threshold: float) -> None:
     if not 0 < threshold <= 1:
         raise ValueError("Cosine threshold must be in (0, 1]")
@@ -241,35 +273,35 @@ def _round(value: float) -> float:
 
 def find_similar_pairs(
     ids: Sequence[str],
-    vectors: Sequence[Sequence[float]],
+    vectors: Any,
     *,
     threshold: float = DEFAULT_SEMANTIC_THRESHOLD,
     block_size: int = 512,
 ) -> list[SimilarPair]:
     """All pairs with cosine similarity >= threshold, sorted by ID.
 
-    Vectors must be unit length, so cosine similarity is the dot product. Uses
-    NumPy in blocks when available (installed with the ``rag`` group), otherwise
-    plain Python, which is only practical for small inputs such as tests.
+    ``vectors`` is a sequence of unit-length vectors or a NumPy matrix, so cosine
+    similarity is the dot product. Uses NumPy in blocks when available (installed
+    with the ``rag`` group), otherwise plain Python, which is only practical for
+    small inputs such as tests.
     """
     _check_threshold(threshold)
     if len(ids) != len(vectors):
         raise ValueError("Need exactly one vector per ID")
     if len(set(ids)) != len(ids):
         raise ValueError("IDs must be unique")
-    rows = _check_vectors(vectors)
+    matrix = _as_matrix(vectors)
     found: list[tuple[int, int, float]] = []
-    try:
-        import numpy as np
-    except ImportError:  # pragma: no cover - depends on the environment
-        for i in range(len(rows)):
-            for j in range(i + 1, len(rows)):
-                similarity = sum(a * b for a, b in zip(rows[i], rows[j], strict=True))
+    if isinstance(matrix, list):  # pragma: no cover - only without NumPy
+        for i in range(len(matrix)):
+            for j in range(i + 1, len(matrix)):
+                similarity = _dot(matrix[i], matrix[j])
                 if similarity >= threshold:
                     found.append((i, j, similarity))
     else:
-        matrix = np.asarray(rows, dtype=np.float64)
-        for start in range(0, len(rows), block_size):
+        import numpy as np
+
+        for start in range(0, len(matrix), block_size):
             block = matrix[start : start + block_size] @ matrix.T
             for offset, column in zip(*np.nonzero(block >= threshold), strict=True):
                 i, j = start + int(offset), int(column)
@@ -285,7 +317,7 @@ def find_similar_pairs(
 
 def deduplicate_semantic(
     cases: Sequence[AITACase],
-    vectors: Sequence[Sequence[float]],
+    vectors: Any,
     *,
     threshold: float = DEFAULT_SEMANTIC_THRESHOLD,
     preferred_ids: Collection[str] = (),
@@ -294,16 +326,25 @@ def deduplicate_semantic(
     """Keep one record per group of near-duplicates (connected by similar pairs).
 
     Pass the exact-deduplicated cases of ALL provider partitions, before
-    splitting. The kept record is chosen like exact deduplication: preferred IDs
-    first (original test posts, the source of Golden and development records),
-    then the smallest post ID. The result does not depend on input order.
+    splitting, with one vector per case in the same order. The kept record is
+    chosen like exact deduplication: preferred IDs first (original test posts,
+    the source of Golden and development records), then the smallest post ID.
+    The result does not depend on input order.
     """
-    records = sorted(cases, key=lambda case: case.post_id)
-    order = {case.post_id: index for index, case in enumerate(cases)}
-    if len(order) != len(cases):
+    if len(cases) != len(vectors):
+        raise ValueError("Need exactly one vector per case")
+    position = {case.post_id: index for index, case in enumerate(cases)}
+    if len(position) != len(cases):
         raise ValueError("Run exact deduplication first: repeated post IDs")
-    rows = [vectors[order[case.post_id]] for case in records]
+    records = sorted(cases, key=lambda case: case.post_id)
     ids = [case.post_id for case in records]
+    matrix = _as_matrix(vectors)
+    permutation = [position[post_id] for post_id in ids]
+    rows = (
+        [matrix[index] for index in permutation]
+        if isinstance(matrix, list)
+        else matrix[permutation]
+    )
     pairs = find_similar_pairs(ids, rows, threshold=threshold)
 
     parent = {post_id: post_id for post_id in ids}
@@ -324,7 +365,7 @@ def deduplicate_semantic(
         groups[find(post_id)].append(post_id)
 
     preferred = set(preferred_ids)
-    vector_of = dict(zip(ids, _check_vectors(rows), strict=True))
+    row_of = {post_id: index for index, post_id in enumerate(ids)}
     direct = {(p.left, p.right) for p in pairs}
     removed: set[str] = set()
     duplicates = []
@@ -336,9 +377,7 @@ def deduplicate_semantic(
             if post_id == kept:
                 continue
             removed.add(post_id)
-            similarity = sum(
-                a * b for a, b in zip(vector_of[post_id], vector_of[kept], strict=True)
-            )
+            similarity = _dot(rows[row_of[post_id]], rows[row_of[kept]])
             reason: SemanticReason = (
                 "semantic_duplicate"
                 if tuple(sorted((post_id, kept))) in direct
@@ -358,13 +397,49 @@ def deduplicate_semantic(
     )
 
 
+def embed_in_chunks(
+    embedder: Any,
+    cases: Sequence[AITACase],
+    *,
+    chunk_size: int = 2048,
+    progress: Callable[[int, int], None] | None = None,
+) -> Any:
+    """Embed with the shared Embedder chunk by chunk into one compact matrix.
+
+    Only one chunk exists as Python lists at a time, which keeps memory low for
+    the full dataset (a Colab session has about 12 GB).
+    """
+    if chunk_size < 1:
+        raise ValueError("Chunk size must be positive")
+    try:
+        import numpy as np
+    except ImportError:  # pragma: no cover - depends on the environment
+        return embedder.embed_documents(cases)
+    matrix = None
+    for start in range(0, len(cases), chunk_size):
+        chunk = np.asarray(
+            embedder.embed_documents(cases[start : start + chunk_size]),
+            dtype=np.float64,
+        )
+        if matrix is None:
+            matrix = np.empty((len(cases), chunk.shape[1]))
+        matrix[start : start + len(chunk)] = chunk
+        if progress is not None:
+            progress(start + len(chunk), len(cases))
+    return matrix if matrix is not None else np.zeros((0, 0))
+
+
 SemanticDeduplicator = Callable[
     [list[AITACase], Collection[str]], SemanticDeduplicationResult
 ]
 
 
 def semantic_deduplicator(
-    embedder: Any, *, threshold: float = DEFAULT_SEMANTIC_THRESHOLD
+    embedder: Any,
+    *,
+    threshold: float = DEFAULT_SEMANTIC_THRESHOLD,
+    chunk_size: int = 2048,
+    progress: Callable[[int, int], None] | None = None,
 ) -> SemanticDeduplicator:
     """Bind the shared RAG-01 ``Embedder`` for use in ``pipeline.prepare``."""
     _check_threshold(threshold)
@@ -372,7 +447,9 @@ def semantic_deduplicator(
     def run(
         cases: list[AITACase], preferred_ids: Collection[str]
     ) -> SemanticDeduplicationResult:
-        vectors = embedder.embed_documents(cases)
+        vectors = embed_in_chunks(
+            embedder, cases, chunk_size=chunk_size, progress=progress
+        )
         return deduplicate_semantic(
             cases,
             vectors,

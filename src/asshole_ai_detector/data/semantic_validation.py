@@ -1,29 +1,49 @@
 """RAG-04: validate the semantic near-duplicate threshold (Milestone 2, Section 3.6).
 
-Development data only. 20 duplicate pairs (a development post and a lightly
-edited copy) and 20 non-duplicate pairs (a development post and its nearest
-different development post) are embedded with the shared RAG-01 ``Embedder``.
-The threshold passes when every duplicate is at or above it and every
-non-duplicate is below it. No labels are used, and Golden records are never
-read here.
+Validation must not be circular: it runs on development posts from a
+preprocessing run WITHOUT ``--semantic-dedup``, so the nearest neighbours have
+not already been filtered at the threshold being tested.
 
-The light edits are generated deterministically (one sentence dropped, a few
-words and contractions changed, title unchanged). Hand-written edits can be
-passed instead through ``edited_texts``.
+1. ``build_review_candidates`` samples development posts with a fixed seed,
+   independent of similarity scores. For each sampled post it proposes a
+   lightly edited copy and the post's nearest other development post.
+2. A person labels every candidate pair ``duplicate`` or ``not_duplicate``. The
+   review file shows no similarity scores, so the labels are not anchored on
+   them. A nearest neighbour can turn out to be a real duplicate; it is then
+   counted as one.
+3. ``evaluate_reviewed_pairs`` measures the similarity of every labelled pair
+   and checks the threshold: every duplicate at or above it, every
+   non-duplicate below it.
+
+Then preprocessing is run with ``--semantic-dedup`` using the chosen threshold.
+No consensus labels are used, and Golden records are never read here.
 """
 
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from random import Random
-from typing import Any
+from typing import Any, Literal
 
 from asshole_ai_detector.schemas.case import AITACase
 
-from .deduplication import DEFAULT_SEMANTIC_THRESHOLD, _check_threshold, _round
+from .deduplication import (
+    DEFAULT_SEMANTIC_THRESHOLD,
+    _as_matrix,
+    _check_threshold,
+    _dot,
+    _round,
+    embed_in_chunks,
+)
 
-DEFAULT_PAIR_COUNT = 20
+# Section 3.6: at least 20 duplicate and 20 non-duplicate pairs.
+MIN_PAIRS_PER_LABEL = 20
+# Sample a few extra posts: some nearest neighbours may be labelled duplicates.
+DEFAULT_SAMPLE_SIZE = 25
 MIN_SENTENCES = 4
+
+type PairLabel = Literal["duplicate", "not_duplicate"]
+LABELS: tuple[str, ...] = ("duplicate", "not_duplicate")
 
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 # Small, meaning-preserving changes. Applied on lowercased text (DATA-02 output).
@@ -63,92 +83,174 @@ def light_edit(text: str, rng: Random) -> str:
     return edited
 
 
-def _dot(left: Sequence[float], right: Sequence[float]) -> float:
-    return sum(a * b for a, b in zip(left, right, strict=True))
+def ensure_not_semantically_filtered(report: Mapping[str, Any]) -> None:
+    """Refuse data whose near-duplicates were already removed (circular check)."""
+    if report.get("semantic_near_duplicate_scan") not in (None, "not_run"):
+        raise ValueError(
+            "Validate on a preprocessing run without --semantic-dedup; this data "
+            "was already filtered at a threshold, so the check would be circular"
+        )
 
 
-def validate_threshold(
+def _sorted_unique(development: Sequence[AITACase]) -> list[AITACase]:
+    cases = sorted(development, key=lambda case: case.post_id)
+    if len({case.post_id for case in cases}) != len(cases):
+        raise ValueError("Development post IDs must be unique")
+    return cases
+
+
+def build_review_candidates(
+    development: Sequence[AITACase],
+    embedder: Any,
+    *,
+    sample_size: int = DEFAULT_SAMPLE_SIZE,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Candidate pairs for human review, two per sampled development post.
+
+    PRIVATE: the result contains narratives so reviewers can judge the pairs.
+    Keep it under ``artifacts/`` and out of Git. It holds no similarity scores.
+    """
+    if sample_size < MIN_PAIRS_PER_LABEL:
+        raise ValueError(f"Sample at least {MIN_PAIRS_PER_LABEL} posts")
+    cases = _sorted_unique(development)
+    eligible = [c for c in cases if len(sentences(c.text)) >= MIN_SENTENCES]
+    if len(eligible) < sample_size or len(cases) < 2:
+        raise ValueError("Not enough development posts long enough to edit")
+    sampled = sorted(
+        Random(seed).sample(eligible, sample_size), key=lambda c: c.post_id
+    )
+
+    vectors = _as_matrix(embed_in_chunks(embedder, cases))
+    row_of = {case.post_id: index for index, case in enumerate(cases)}
+    by_id = {case.post_id: case for case in cases}
+    candidates = []
+    for case in sampled:
+        own = vectors[row_of[case.post_id]]
+        nearest_id = max(
+            (other.post_id for other in cases if other.post_id != case.post_id),
+            key=lambda other_id: (_dot(own, vectors[row_of[other_id]]), other_id),
+        )
+        nearest = by_id[nearest_id]
+        candidates.append(
+            {
+                "pair_id": f"edit:{case.post_id}",
+                "kind": "edited_copy",
+                "post_id": case.post_id,
+                "other_id": None,
+                "title": case.title,
+                "text": case.text,
+                "other_title": case.title,
+                "other_text": light_edit(case.text, Random(f"{seed}:{case.post_id}")),
+                "label": "",
+            }
+        )
+        candidates.append(
+            {
+                "pair_id": f"nearest:{case.post_id}",
+                "kind": "nearest_neighbour",
+                "post_id": case.post_id,
+                "other_id": nearest_id,
+                "title": case.title,
+                "text": case.text,
+                "other_title": nearest.title,
+                "other_text": nearest.text,
+                "label": "",
+            }
+        )
+    return {
+        "audience": "private_reviewers_only",
+        "instructions": (
+            "Set each label to 'duplicate' (same conflict, even if reworded) or "
+            "'not_duplicate'. Do not change anything else."
+        ),
+        "sample_size": sample_size,
+        "seed": seed,
+        "embedding": embedder.manifest(),
+        "candidates": candidates,
+    }
+
+
+def evaluate_reviewed_pairs(
+    review: Mapping[str, Any],
     development: Sequence[AITACase],
     embedder: Any,
     *,
     threshold: float = DEFAULT_SEMANTIC_THRESHOLD,
-    pair_count: int = DEFAULT_PAIR_COUNT,
-    seed: int = 42,
-    edited_texts: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Check one threshold on duplicate and non-duplicate development pairs.
+    """Check a threshold against human-labelled pairs.
 
-    The result has post IDs and similarity scores only, never narratives.
+    The result has pair IDs, post IDs, labels and similarity scores only, never
+    narratives.
     """
     _check_threshold(threshold)
-    if pair_count < 1:
-        raise ValueError("Need at least one pair of each kind")
-    cases = sorted(development, key=lambda case: case.post_id)
-    if len({case.post_id for case in cases}) != len(cases):
-        raise ValueError("Development post IDs must be unique")
-    if len(cases) < pair_count + 1:
-        raise ValueError("Not enough development posts for the requested pairs")
-
-    if edited_texts is not None:
-        unknown = set(edited_texts) - {case.post_id for case in cases}
-        if unknown:
-            raise ValueError(f"Edited texts for unknown posts: {sorted(unknown)}")
-        sampled_ids = sorted(edited_texts)
-        if len(sampled_ids) != pair_count:
-            raise ValueError(f"Expected {pair_count} edited texts")
-        edits = dict(edited_texts)
-    else:
-        rng = Random(seed)
-        eligible = [c for c in cases if len(sentences(c.text)) >= MIN_SENTENCES]
-        if len(eligible) < pair_count:
-            raise ValueError("Not enough development posts long enough to edit")
-        sampled_ids = sorted(c.post_id for c in rng.sample(eligible, pair_count))
-        edits = {}
-        for post_id in sampled_ids:
-            text = next(c.text for c in cases if c.post_id == post_id)
-            edits[post_id] = light_edit(text, Random(f"{seed}:{post_id}"))
-
+    cases = _sorted_unique(development)
     by_id = {case.post_id: case for case in cases}
-    vectors = embedder.embed_documents(cases)
-    vector_of = dict(zip((case.post_id for case in cases), vectors, strict=True))
-    edited_vectors = embedder.embed_documents(
-        [_Document(by_id[post_id].title, edits[post_id]) for post_id in sampled_ids]
+    candidates = review["candidates"]
+    if len({c["pair_id"] for c in candidates}) != len(candidates):
+        raise ValueError("Repeated pair IDs in the review file")
+    for candidate in candidates:
+        if candidate["label"] not in LABELS:
+            raise ValueError(f"{candidate['pair_id']}: label must be one of {LABELS}")
+        for key in ("post_id", "other_id"):
+            if candidate[key] is not None and candidate[key] not in by_id:
+                raise ValueError(
+                    f"{candidate['pair_id']}: unknown post {candidate[key]}"
+                )
+        if (
+            candidate["kind"] == "edited_copy"
+            and candidate["text"] != by_id[candidate["post_id"]].text
+        ):
+            raise ValueError(f"{candidate['pair_id']}: post text changed since review")
+
+    counts = {label: sum(c["label"] == label for c in candidates) for label in LABELS}
+    short = [label for label, n in counts.items() if n < MIN_PAIRS_PER_LABEL]
+    if short:
+        raise ValueError(
+            f"Need at least {MIN_PAIRS_PER_LABEL} pairs per label, got {counts}; "
+            "build candidates with a larger sample size"
+        )
+
+    vectors = _as_matrix(embed_in_chunks(embedder, cases))
+    row_of = {case.post_id: index for index, case in enumerate(cases)}
+    edited = [c for c in candidates if c["kind"] == "edited_copy"]
+    edited_vectors = _as_matrix(
+        embedder.embed_documents(
+            [_Document(c["other_title"], c["other_text"]) for c in edited]
+        )
     )
+    edited_row = {c["pair_id"]: index for index, c in enumerate(edited)}
 
-    duplicates = []
-    non_duplicates = []
-    for post_id, edited_vector in zip(sampled_ids, edited_vectors, strict=True):
-        duplicates.append(
-            {
-                "post_id": post_id,
-                "similarity": _round(_dot(vector_of[post_id], edited_vector)),
-            }
+    pairs = []
+    for candidate in sorted(candidates, key=lambda c: c["pair_id"]):
+        own = vectors[row_of[candidate["post_id"]]]
+        other = (
+            edited_vectors[edited_row[candidate["pair_id"]]]
+            if candidate["kind"] == "edited_copy"
+            else vectors[row_of[candidate["other_id"]]]
         )
-        nearest_id, nearest = max(
-            (
-                (other_id, _dot(vector_of[post_id], vector))
-                for other_id, vector in vector_of.items()
-                if other_id != post_id
-            ),
-            key=lambda item: (item[1], item[0]),
-        )
-        non_duplicates.append(
+        pairs.append(
             {
-                "post_id": post_id,
-                "nearest_id": nearest_id,
-                "similarity": _round(nearest),
+                "pair_id": candidate["pair_id"],
+                "kind": candidate["kind"],
+                "post_id": candidate["post_id"],
+                "other_id": candidate["other_id"],
+                "label": candidate["label"],
+                "similarity": _round(_dot(own, other)),
             }
         )
 
-    missed = [d["post_id"] for d in duplicates if d["similarity"] < threshold]
-    flagged = [d["post_id"] for d in non_duplicates if d["similarity"] >= threshold]
-    lowest_duplicate = min(d["similarity"] for d in duplicates)
-    highest_non_duplicate = max(d["similarity"] for d in non_duplicates)
+    duplicates = [p for p in pairs if p["label"] == "duplicate"]
+    non_duplicates = [p for p in pairs if p["label"] == "not_duplicate"]
+    missed = [p["pair_id"] for p in duplicates if p["similarity"] < threshold]
+    flagged = [p["pair_id"] for p in non_duplicates if p["similarity"] >= threshold]
+    lowest_duplicate = min(p["similarity"] for p in duplicates)
+    highest_non_duplicate = max(p["similarity"] for p in non_duplicates)
     return {
         "threshold": threshold,
-        "pair_count": pair_count,
-        "seed": seed,
-        "edit_source": "provided" if edited_texts is not None else "generated",
+        "validated_before_semantic_filtering": True,
+        "label_counts": counts,
+        "seed": review["seed"],
         "embedding": embedder.manifest(),
         "passed": not missed and not flagged,
         "missed_duplicates": missed,
@@ -162,6 +264,5 @@ def validate_threshold(
             if highest_non_duplicate < lowest_duplicate
             else None
         ),
-        "duplicate_pairs": duplicates,
-        "non_duplicate_pairs": non_duplicates,
+        "pairs": pairs,
     }

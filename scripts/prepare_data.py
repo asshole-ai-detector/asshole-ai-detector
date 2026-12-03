@@ -55,7 +55,11 @@ def main() -> None:
 
         embedder = load_qwen3_embedder(EmbeddingConfig.from_mapping(config["rag"]))
         semantic_dedup = semantic_deduplicator(
-            embedder, threshold=float(splits["near_duplicate_cosine_threshold"])
+            embedder,
+            threshold=float(splits["near_duplicate_cosine_threshold"]),
+            progress=lambda done, total: print(
+                f"Embedded {done}/{total} posts", flush=True
+            ),
         )
 
     train = load_aita_dataset(revision=revision, splits=("train",))
