@@ -12,14 +12,17 @@ from asshole_ai_detector.data.deduplication import (
     SimilarPair,
     check_partition_leakage,
     deduplicate_semantic,
+    embed_in_chunks,
     find_similar_pairs,
     semantic_deduplicator,
 )
 from asshole_ai_detector.data.pipeline import export_prepared, load_prepared, prepare
 from asshole_ai_detector.data.semantic_validation import (
+    build_review_candidates,
+    ensure_not_semantically_filtered,
+    evaluate_reviewed_pairs,
     light_edit,
     sentences,
-    validate_threshold,
 )
 from asshole_ai_detector.rag.embeddings import Embedder, EmbeddingConfig
 from asshole_ai_detector.schemas.case import AITACase, AITAComment, DerivedFields
@@ -243,6 +246,22 @@ def test_semantic_deduplicator_uses_the_shared_embedder():
     assert result.threshold == 0.9 and result.embedding == MANIFEST
 
 
+def test_embedding_in_chunks_keeps_order_and_reports_progress():
+    np = pytest.importorskip("numpy")
+    vectors = {f"p{i}": axis(i % 8) for i in range(5)}
+    embedder = VectorEmbedder(vectors)
+    seen = []
+    matrix = embed_in_chunks(
+        embedder,
+        [case(f"p{i}") for i in range(5)],
+        chunk_size=2,
+        progress=lambda done, total: seen.append((done, total)),
+    )
+    assert embedder.calls == 3
+    assert seen == [(2, 5), (4, 5), (5, 5)]
+    assert np.array_equal(matrix, np.asarray([vectors[f"p{i}"] for i in range(5)]))
+
+
 def test_real_embedder_flags_light_rewording_but_not_unrelated_posts():
     """End to end through the RAG-01 Embedder with a word-based stand-in model."""
     story = " ".join(f"word{i}" for i in range(80))
@@ -393,43 +412,122 @@ def development_cases(count=25):
     ]
 
 
-def test_validation_reports_pairs_and_passes_a_separating_threshold():
-    result = validate_threshold(
-        development_cases(), bag_of_words_embedder(), threshold=0.8, pair_count=20
+def reviewed(cases, sample_size=25, nearest_label="not_duplicate", overrides=()):
+    """Candidates labelled the way a careful reviewer would for these stories."""
+    review = build_review_candidates(
+        cases, bag_of_words_embedder(), sample_size=sample_size
     )
-    assert len(result["duplicate_pairs"]) == len(result["non_duplicate_pairs"]) == 20
+    for candidate in review["candidates"]:
+        candidate["label"] = (
+            "duplicate" if candidate["kind"] == "edited_copy" else nearest_label
+        )
+    for candidate in review["candidates"]:
+        if candidate["pair_id"] in overrides:
+            candidate["label"] = overrides[candidate["pair_id"]]
+    return review
+
+
+def test_candidates_are_sampled_independently_of_similarity_and_hide_scores():
+    cases = development_cases(30)
+    review = build_review_candidates(cases, bag_of_words_embedder())
+    candidates = review["candidates"]
+
+    assert len(candidates) == 50
+    assert {c["kind"] for c in candidates} == {"edited_copy", "nearest_neighbour"}
+    assert all(c["label"] == "" for c in candidates)
+    assert all("similarity" not in c for c in candidates)
+    assert review["audience"] == "private_reviewers_only"
+    nearest = [c for c in candidates if c["kind"] == "nearest_neighbour"]
+    assert all(c["other_id"] not in (None, c["post_id"]) for c in nearest)
+
+    # The sample depends on the seed only, not on the embedding scores.
+    other = build_review_candidates(
+        cases, VectorEmbedder({c.post_id: axis(i % 8) for i, c in enumerate(cases)})
+    )
+    sampled = {c["post_id"] for c in candidates}
+    assert {c["post_id"] for c in other["candidates"]} == sampled
+    assert build_review_candidates(cases, bag_of_words_embedder()) == review
+
+
+def test_candidates_need_enough_posts():
+    with pytest.raises(ValueError):
+        build_review_candidates(development_cases(10), bag_of_words_embedder())
+    with pytest.raises(ValueError):
+        build_review_candidates(
+            development_cases(), bag_of_words_embedder(), sample_size=19
+        )
+
+
+def test_reviewed_pairs_pass_a_separating_threshold():
+    cases = development_cases()
+    result = evaluate_reviewed_pairs(
+        reviewed(cases), cases, bag_of_words_embedder(), threshold=0.8
+    )
+
+    assert result["label_counts"] == {"duplicate": 25, "not_duplicate": 25}
     assert result["passed"] is True
+    assert result["validated_before_semantic_filtering"] is True
     low, high = result["separating_range"]
     assert low < 0.8 <= high
-    assert result["edit_source"] == "generated"
-    assert all(p["nearest_id"] != p["post_id"] for p in result["non_duplicate_pairs"])
-    # Deterministic for a fixed seed.
-    again = validate_threshold(
-        development_cases(), bag_of_words_embedder(), threshold=0.8, pair_count=20
-    )
-    assert again == result
+    assert all("text" not in pair for pair in result["pairs"])
 
 
-def test_validation_lists_misses_and_false_flags():
+def test_reviewed_pairs_list_misses_and_false_flags():
     cases = development_cases()
-    too_high = validate_threshold(cases, bag_of_words_embedder(), threshold=0.999)
+    review = reviewed(cases)
+    too_high = evaluate_reviewed_pairs(
+        review, cases, bag_of_words_embedder(), threshold=0.999
+    )
     assert too_high["passed"] is False and too_high["missed_duplicates"]
-    too_low = validate_threshold(cases, bag_of_words_embedder(), threshold=0.01)
+    too_low = evaluate_reviewed_pairs(
+        review, cases, bag_of_words_embedder(), threshold=0.01
+    )
     assert too_low["passed"] is False and too_low["flagged_non_duplicates"]
 
 
-def test_validation_accepts_hand_written_edits():
+def test_a_nearest_neighbour_labelled_duplicate_counts_as_duplicate():
     cases = development_cases()
-    edits = {c.post_id: c.text + " slightly changed" for c in cases[:3]}
-    result = validate_threshold(
-        cases, bag_of_words_embedder(), threshold=0.8, pair_count=3, edited_texts=edits
+    review = reviewed(cases)
+    first = next(
+        c["pair_id"] for c in review["candidates"] if c["kind"] == "nearest_neighbour"
     )
-    assert result["edit_source"] == "provided"
-    assert [p["post_id"] for p in result["duplicate_pairs"]] == sorted(edits)
-    with pytest.raises(ValueError):
-        validate_threshold(cases, bag_of_words_embedder(), edited_texts={"nope": "x"})
+    review = reviewed(cases, overrides={first: "duplicate"})
+    result = evaluate_reviewed_pairs(
+        review, cases, bag_of_words_embedder(), threshold=0.8
+    )
+
+    assert result["label_counts"] == {"duplicate": 26, "not_duplicate": 24}
+    assert first in result["missed_duplicates"]
 
 
-def test_validation_needs_enough_development_posts():
+@pytest.mark.parametrize(
+    "problem", ["unlabelled", "too_few", "changed_text", "unknown"]
+)
+def test_review_problems_are_rejected(problem):
+    cases = development_cases()
+    review = reviewed(cases, sample_size=20)
+    candidate = review["candidates"][0]
+    if problem == "unlabelled":
+        candidate["label"] = ""
+    elif problem == "too_few":
+        candidate = next(
+            c for c in review["candidates"] if c["kind"] == "nearest_neighbour"
+        )
+        candidate["label"] = "duplicate"
+    elif problem == "changed_text":
+        candidate["text"] += " edited"
+    else:
+        candidate["post_id"] = "missing"
     with pytest.raises(ValueError):
-        validate_threshold(development_cases(5), bag_of_words_embedder())
+        evaluate_reviewed_pairs(review, cases, bag_of_words_embedder())
+
+
+@pytest.mark.parametrize("status", ["completed", "anything"])
+def test_semantically_filtered_data_is_refused(status):
+    with pytest.raises(ValueError, match="circular"):
+        ensure_not_semantically_filtered({"semantic_near_duplicate_scan": status})
+
+
+@pytest.mark.parametrize("report", [{"semantic_near_duplicate_scan": "not_run"}, {}])
+def test_unfiltered_data_is_accepted(report):
+    ensure_not_semantically_filtered(report)

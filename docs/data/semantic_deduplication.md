@@ -29,7 +29,7 @@ This means:
 | Similarity | Dot product of unit-length vectors from `Embedder.embed_documents` (`title + "\n" + text`) |
 | Threshold | `splits.near_duplicate_cosine_threshold` in `configs/default.yaml` (initial 0.95); a pair counts when similarity ≥ threshold |
 | Groups | Posts connected by similar pairs, including through other members (`transitive_semantic_duplicate`) |
-| Kept record | Original provider **test** posts first (the source of Golden and development records), then the smallest post ID; same policy as exact deduplication, independent of input order |
+| Kept record | Same tie-break as DATA-04 exact deduplication: original provider test posts first, then the smallest post ID, independent of input order. This is only a deterministic tie-break: with `combined_stratified`, Golden and development records come from both provider partitions. The Golden → development → RAG priority is guaranteed because the step runs before splitting, so each group has a single record when partitions are assigned |
 | Leakage check | After splitting, no detected pair may have both posts in the retained partitions (held-out, development, retrieval); otherwise preprocessing fails |
 
 `find_similar_pairs` uses NumPy in blocks (installed with the `rag` group). Comparing about 48,000 posts takes a
@@ -45,24 +45,40 @@ couple of minutes; embedding them takes most of the time (about 47 minutes on a 
 
 ## Threshold validation (Section 3.6)
 
-`semantic_validation.validate_threshold` uses development data only: 20 duplicate pairs (a development post and a
-lightly edited copy) and 20 non-duplicate pairs (the same posts and their nearest different development post).
-Light edits are generated deterministically (one middle sentence dropped, a few words and contractions changed,
-title unchanged); hand-written edits can be passed with `edited_texts`. The threshold passes when no duplicate is
-below it and no non-duplicate reaches it. The result lists both groups' scores and the range of thresholds that
-would separate them. Golden records and all labels are never used.
+Validation must not be circular. On data that was already filtered at 0.95, every remaining nearest neighbour is
+below 0.95 by construction, so false positives could never show up. The validation therefore runs on development
+posts from a preprocessing run **without** `--semantic-dedup`, and the script refuses filtered data.
+
+1. **Candidates** (`build_review_candidates`): 25 development posts are sampled with the project seed, independent
+   of similarity scores. Each gets two candidate pairs: a lightly edited copy (one middle sentence dropped, a few
+   words and contractions changed, title unchanged) and its nearest other development post. The review file
+   contains narratives, so it is private, and it shows no similarity scores, so labels are not anchored on them.
+2. **Review**: a team member labels every pair `duplicate` (same conflict, even if reworded) or `not_duplicate`.
+   A nearest neighbour that is really the same story is labelled `duplicate` and counted as one. At least 20 pairs
+   of each label are required; sampling 25 posts leaves room for that.
+3. **Evaluate** (`evaluate_reviewed_pairs`): similarity of every labelled pair. The threshold passes when no
+   duplicate is below it and no non-duplicate reaches it; the result also gives the range of thresholds that
+   separates the two groups.
+4. Set `near_duplicate_cosine_threshold` to the chosen value and run preprocessing with `--semantic-dedup`.
+
+No consensus labels and no Golden records are used.
 
 ## How to run
 
-GPU recommended (for example Colab with a T4):
+GPU recommended for step 4 (for example Colab with a T4); steps 1–3 embed only the 500 development posts.
 
 ```bash
 uv sync --group data --group rag
+# Unfiltered data for validation
+uv run python scripts/prepare_data.py --output-dir artifacts/data-exact
+# 1. Candidate pairs (private file)
+uv run python scripts/validate_semantic_threshold.py candidates --data-dir artifacts/data-exact --review artifacts/semantic_review.json
+# 2. Label every pair in artifacts/semantic_review.json
+# 3. Evaluate
+uv run python scripts/validate_semantic_threshold.py evaluate --data-dir artifacts/data-exact --review artifacts/semantic_review.json
+# 4. Final preprocessing with the chosen threshold
 uv run python scripts/prepare_data.py --semantic-dedup --output-dir artifacts/data-semantic
-uv run python scripts/validate_semantic_threshold.py --data-dir artifacts/data-semantic
 ```
-
-If validation fails, change `near_duplicate_cosine_threshold` and run both commands again with a new output folder.
 
 ## Validation results
 
@@ -70,6 +86,7 @@ If validation fails, change `near_duplicate_cosine_threshold` and run both comma
 | --- | --- |
 | Run date / hardware | _to fill after the real run_ |
 | Threshold | 0.95 (initial) |
+| Reviewed pairs (duplicate / not duplicate) | _to fill_ |
 | Lowest duplicate similarity | _to fill_ |
 | Highest non-duplicate similarity | _to fill_ |
 | Missed duplicates / flagged non-duplicates | _to fill_ |
