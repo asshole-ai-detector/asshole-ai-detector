@@ -10,6 +10,9 @@ data_sources:
     revision: 84c229ffd926e8efaa1828a5d3803f29231f2d0e
     # Both original provider splits are loaded and deduplicated together.
     hf_splits: [train, test]
+  scruples:
+    hf_dataset: tasksource/scruples
+    revision: 3d8d825514313041584e63c56edc7f87ca1a5a93
 
 preprocessing:
   min_post_words: 50
@@ -78,6 +81,7 @@ rag:
 classifier:
   model_family: roberta-base
   labels: [NTA, YTA, ESH, NAH, INFO]
+  tokenizer_max_length: 512
   t_info: null
 
 agent:
