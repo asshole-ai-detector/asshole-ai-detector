@@ -13,9 +13,9 @@ from asshole_ai_detector.classifier.data import (
     SOURCE_DATASET,
     SOURCE_REVISION,
     TOKENIZER_MAX_LENGTH,
+    aita_text_fingerprint,
     export_scruples,
     prepare_scruples,
-    text_fingerprint,
 )
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "configs" / "default.yaml"
@@ -60,7 +60,8 @@ def main() -> None:
         protected = [*aita.splits.held_out, *aita.splits.development]
         excluded_ids = {case.post_id for case in protected}
         excluded_fingerprints = {
-            text_fingerprint(f"{case.title}\n{case.text}") for case in protected
+            aita_text_fingerprint(f"{case.title}\n{case.text}")
+            for case in protected
         }
         manifest_id = aita.splits.manifest.manifest_id
 

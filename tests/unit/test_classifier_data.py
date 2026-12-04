@@ -11,6 +11,7 @@ from asshole_ai_detector.classifier.data import (
     SOURCE_TO_LABEL,
     RejectedRow,
     ScruplesRecord,
+    aita_text_fingerprint,
     export_scruples,
     load_classifier_records,
     map_label,
@@ -19,6 +20,7 @@ from asshole_ai_detector.classifier.data import (
     text_fingerprint,
     tokenize_for_roberta,
 )
+from asshole_ai_detector.data.cleaning import normalize_text
 
 
 def row(identifier, post_id, source_label="AUTHOR", **overrides):
@@ -166,6 +168,77 @@ def test_aita_exclusions_keep_nonempty_train_and_record_status():
     }
     assert prepared.report["aita_overlap"]["status"] == "checked_exact_ids_and_text"
     assert prepared.report["aita_overlap"]["manifest_id"] == "synthetic-aita-manifest"
+
+
+def test_aita_overlap_uses_data02_cleaning_for_urls_and_mentions():
+    raw = raw_splits()
+    story = row(
+        "link-story",
+        "unprotected-post",
+        title="AITA for sharing links?",
+        text=(
+            "I asked u/alice for advice. "
+            "Read [the evidence](https://example.com/a) "
+            "and https://example.com/b before answering."
+        ),
+    )
+    raw["train"].append(story)
+    original = f"{story['title']}\n{story['text']}"
+    aita_cleaned = normalize_text(original)
+
+    # Old casefold/whitespace-only hashing would not detect this overlap.
+    assert text_fingerprint(original) != text_fingerprint(aita_cleaned)
+    prepared = prepare_scruples(
+        raw,
+        protected_text_fingerprints={aita_text_fingerprint(aita_cleaned)},
+    )
+    assert all(
+        record.post_id != "unprotected-post"
+        for record in prepared.records["train"]
+    )
+    assert prepared.report["splits"]["train"]["reject_reasons"] == {
+        "aita_heldout_or_development_overlap": 1,
+    }
+
+
+def test_protected_id_blocks_copies_even_in_earlier_splits():
+    raw = raw_splits()
+    original = row(
+        "protected-source", "golden-post", title="A shared title",
+        text="An edited version of the protected AITA story.",
+    )
+    copy = row(
+        "duplicate-source", "different-post", title="A shared title",
+        text="An edited version of the protected AITA story.",
+    )
+    # The test partition is processed BEFORE the protected train record.
+    raw["test"].append(copy)
+    raw["train"].append(original)
+
+    # One-shot iterators verify the two-pass implementation doesn't consume
+    # the source splits on its first pass and silently lose their records.
+    sources = {split: iter(records) for split, records in raw.items()}
+    prepared = prepare_scruples(
+        sources,
+        protected_post_ids={"golden-post"},
+        protected_text_fingerprints={
+            aita_text_fingerprint("Different text in the original AITA export.")
+        },
+    )
+    assert all(
+        record.post_id != "golden-post"
+        for record in prepared.records["train"]
+    )
+    assert all(
+        record.post_id != "different-post"
+        for record in prepared.records["test"]
+    )
+    assert prepared.report["splits"]["train"]["reject_reasons"] == {
+        "aita_heldout_or_development_overlap": 1,
+    }
+    assert prepared.report["splits"]["test"]["reject_reasons"] == {
+        "aita_heldout_or_development_overlap": 1,
+    }
 
 
 def test_export_reload_refuse_overwrite_and_detect_tampering(tmp_path):

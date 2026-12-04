@@ -20,6 +20,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from asshole_ai_detector.data.cleaning import normalize_text
 from asshole_ai_detector.schemas.annotation import ClassifierLabel
 
 SOURCE_DATASET = "tasksource/scruples"
@@ -89,6 +90,11 @@ def text_fingerprint(text: str) -> str:
     """SHA-256 of a casefolded, whitespace-collapsed text (exact-text guard)."""
     normalized = " ".join(clean_text(text).casefold().split())
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def aita_text_fingerprint(text: str) -> str:
+    """Compare against DATA-02 cleaned AITA stories without altering model inputs."""
+    return text_fingerprint(normalize_text(text))
 
 
 def map_label(source_label: Any, scores: Any) -> ClassifierLabel:
@@ -176,6 +182,29 @@ def prepare_scruples(
     )
     excluded_ids = set(protected_post_ids or ())
     excluded_fingerprints = set(protected_text_fingerprints or ())
+
+    # Materialize each partition exactly once (including one-shot iterators).
+    # Sorting retains the existing deterministic test > validation > train order.
+    ordered_rows = {
+        split: sorted(source_splits[split], key=_sort_key)
+        for split in DEDUP_PRIORITY
+    }
+
+    # Pass 1: a protected post ID taints *all* copies of its Scruples text,
+    # including copies in higher-priority splits processed before that post.
+    for rows in ordered_rows.values():
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            post_id = row.get("post_id")
+            if not isinstance(post_id, str) or post_id.strip() not in excluded_ids:
+                continue
+            title, body = clean_text(row.get("title")), clean_text(row.get("text"))
+            if title and body:
+                excluded_fingerprints.add(
+                    aita_text_fingerprint(f"{title}\n{body}")
+                )
+
     seen_ids: dict[str, str] = {}
     seen_posts: dict[str, str] = {}
     seen_text: dict[str, str] = {}
@@ -183,7 +212,7 @@ def prepare_scruples(
     split_stats: dict[str, dict[str, Any]] = {}
 
     for split in DEDUP_PRIORITY:
-        rows = sorted(source_splits[split], key=_sort_key)
+        rows = ordered_rows[split]
         rejects: Counter[str] = Counter()
         source_counts: Counter[str] = Counter()
         for row in rows:
@@ -198,7 +227,8 @@ def prepare_scruples(
                 rejects[exc.reason] += 1
                 continue
             content_hash = text_fingerprint(item.text)
-            if item.post_id in excluded_ids or content_hash in excluded_fingerprints:
+            aita_hash = aita_text_fingerprint(item.text)
+            if item.post_id in excluded_ids or aita_hash in excluded_fingerprints:
                 rejects["aita_heldout_or_development_overlap"] += 1
             elif item.source_id in seen_ids:
                 rejects["duplicate_source_id"] += 1
