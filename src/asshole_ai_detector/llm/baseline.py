@@ -260,9 +260,10 @@ SUMMARY_FILE = "summary.json"
 
 
 def write_run(
-    output_dir: Path, config: dict[str, Any], records: Sequence[BaselineRecord]
+    output_dir: str | Path, config: dict[str, Any], records: Sequence[BaselineRecord]
 ) -> dict[str, Any]:
     """Save configuration, every record and the summary. Refuses non-empty folders."""
+    output_dir = Path(output_dir)
     if output_dir.exists() and any(output_dir.iterdir()):
         raise FileExistsError(f"Output folder is not empty: {output_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -277,7 +278,8 @@ def write_run(
     return summary
 
 
-def load_records(output_dir: Path) -> list[BaselineRecord]:
+def load_records(output_dir: str | Path) -> list[BaselineRecord]:
     """Reload saved records, e.g. to recompute ``summarize`` without the model."""
+    output_dir = Path(output_dir)
     with (output_dir / OUTPUTS_FILE).open(encoding="utf-8") as file:
         return [BaselineRecord(**json.loads(line)) for line in file if line.strip()]

@@ -278,6 +278,7 @@ def test_run_artifacts_round_trip_and_never_overwrite(tmp_path):
     summary = write_run(tmp_path / "run", {"prompt_version": "v1"}, records)
 
     assert load_records(tmp_path / "run") == records
+    assert load_records(str(tmp_path / "run")) == records  # A plain string path works too.
     assert summarize(load_records(tmp_path / "run")) == summary
     saved = json.loads((tmp_path / "run" / "summary.json").read_text())
     assert saved == summary
