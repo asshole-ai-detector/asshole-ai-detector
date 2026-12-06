@@ -50,18 +50,24 @@ below 0.95 by construction, so false positives could never show up. The validati
 posts from a preprocessing run **without** `--semantic-dedup`, and the script refuses filtered data.
 
 1. **Candidates** (`build_review_candidates`): 25 development posts are sampled with the project seed, independent
-   of similarity scores. Each gets two candidate pairs: a lightly edited copy (one middle sentence dropped, a few
+   of similarity scores. Each gets an edited-copy pair and, unless already proposed in the opposite direction, a nearest-neighbour pair: a lightly edited copy (one middle sentence dropped, a few
    words and contractions changed, title unchanged) and its nearest other development post. The review file
    contains narratives, so it is private, and it shows no similarity scores, so labels are not anchored on them.
 2. **Review**: a team member labels every pair `duplicate` (same conflict, even if reworded) or `not_duplicate`.
-   A nearest neighbour that is really the same story is labelled `duplicate` and counted as one. At least 20 pairs
-   of each label are required; sampling 25 posts leaves room for that.
+   A nearest neighbour that is really the same story is labelled `duplicate` and counted as one. At least 20 **distinct unordered pairs**
+   of each label are required. Reciprocal neighbours count once; repeated identical edited-copy comparisons
+   count once too. Conflicting labels for one pair are rejected. Increase `--sample-size` if the unique count
+   is insufficient; 25 posts do not guarantee 20 non-duplicate pairs.
 3. **Evaluate** (`evaluate_reviewed_pairs`): similarity of every labelled pair. The threshold passes when no
    duplicate is below it and no non-duplicate reaches it; the result also gives the range of thresholds that
-   separates the two groups.
+   separates the two groups. Decisions and saved similarities retain full precision; no rounding or epsilon
+   is applied to the inclusive `similarity >= threshold` rule.
 4. Set `near_duplicate_cosine_threshold` to the chosen value and run preprocessing with `--semantic-dedup`.
+5. Select final Golden candidates through `select_semantic_golden.py`, supplying **every** preliminary
+   development export used for threshold tuning, model selection or other development decisions. Do not
+   select directly from the repartitioned pool without these exclusions.
 
-No consensus labels and no Golden records are used.
+Threshold-validation pairs use only preliminary development narratives, without consensus labels or Golden narratives. Final Golden selection uses the guarded handoff described below.
 
 ## How to run
 
@@ -78,7 +84,48 @@ uv run python scripts/validate_semantic_threshold.py candidates --data-dir artif
 uv run python scripts/validate_semantic_threshold.py evaluate --data-dir artifacts/data-exact --review artifacts/semantic_review.json
 # 4. Final preprocessing with the chosen threshold
 uv run python scripts/prepare_data.py --semantic-dedup --output-dir artifacts/data-semantic
+# 5. Guarded Golden handoff (repeat --tuning-dir for every earlier development run)
+uv run python scripts/select_semantic_golden.py --data-dir artifacts/data-semantic --tuning-dir artifacts/data-exact --output-dir artifacts/golden-semantic
 ```
+
+## Historical development exclusions and semantic audit
+
+The candidate command writes `semantic_tuning_inventory.json` **before** exposing pairs. It reserves the
+entire preliminary development partition, including unsampled posts and nearest neighbours. The artifact
+contains sorted IDs, source revision, preliminary manifest ID, and a digest of the full preliminary corpus;
+it contains no narratives. Evaluation checks the review's inventory identifier against that export.
+Preserve the inventory even if a review fails or the threshold changes. For development work outside pair
+review, use `validate_semantic_threshold.py register --data-dir ...` before inspecting the development set.
+Old review files without an inventory binding must be regenerated; do not silently reuse them.
+
+Repartitioning does **not** make previously inspected development stories held out again. The guarded
+Golden command verifies every supplied inventory, reconciles the final corpus against the preliminary
+corpus and recorded semantic removals, and checks that semantic connected groups have one survivor.
+It excludes historical development IDs **and their surviving semantic group representatives** through the
+existing EVAL-01 `excluded_ids` parameter. This covers transitive groups too. Missing inventories, changed
+source revisions, changed survivor content and inconsistent removal records fail before selection.
+Category shortages remain visible; the command never restores excluded cases to meet a quota.
+Optional `--missing-context-ids path.json` accepts EVAL-01 nominations as a JSON list of IDs; nominations
+that overlap historical exclusions are rejected by EVAL-01.
+
+The final DATA-05 Golden *pool* can still contain historical development cases. Only the guarded selection
+is eligible to proceed to annotation. Existing EVAL-01 APIs do not enforce this history themselves. Every
+historical run must be supplied: no program can detect an omitted or unrecorded tuning run. If tuning used
+a different source corpus or revision, this handoff deliberately stops; reconcile that history before
+proceeding rather than dropping the inventory. No DATA-05 or EVAL-01 API is changed.
+
+The command writes `golden_candidates.json`, `selection_report.json`, then `semantic_selection_audit.json`
+as its completion artifact. The audit binds the final manifest and corpus, semantic threshold, embedding
+configuration/revision, detected pairs and removals, historical inventories, exclusions and selected IDs
+to a separate `audit_id`. Different semantic configurations therefore have different audit IDs even when
+the split manifest is unchanged. `semantic_provenance.verify_semantic_audit(audit, final, details)` checks a
+saved audit against the final export and semantic details. This is a checksum, not a signature or evidence
+that real-model validation passed. Keep the validation report alongside it; real-data validation remains
+a required manual acceptance step before merge.
+
+Rebuild or validate RAG-02 and CLF-01 overlap artifacts against the final partitions. Their existing
+interfaces and implementations are unchanged by this handoff. Keep all inventories and audits under
+private, Git-ignored `artifacts/`; use a new Golden output directory for each run.
 
 ## Validation results
 

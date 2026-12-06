@@ -432,7 +432,7 @@ def test_candidates_are_sampled_independently_of_similarity_and_hide_scores():
     review = build_review_candidates(cases, bag_of_words_embedder())
     candidates = review["candidates"]
 
-    assert len(candidates) == 50
+    assert len(candidates) == 46  # Four reciprocal neighbour rows are collapsed.
     assert {c["kind"] for c in candidates} == {"edited_copy", "nearest_neighbour"}
     assert all(c["label"] == "" for c in candidates)
     assert all("similarity" not in c for c in candidates)
@@ -464,7 +464,7 @@ def test_reviewed_pairs_pass_a_separating_threshold():
         reviewed(cases), cases, bag_of_words_embedder(), threshold=0.8
     )
 
-    assert result["label_counts"] == {"duplicate": 25, "not_duplicate": 25}
+    assert result["label_counts"] == {"duplicate": 25, "not_duplicate": 20}
     assert result["passed"] is True
     assert result["validated_before_semantic_filtering"] is True
     low, high = result["separating_range"]
@@ -486,17 +486,21 @@ def test_reviewed_pairs_list_misses_and_false_flags():
 
 
 def test_a_nearest_neighbour_labelled_duplicate_counts_as_duplicate():
-    cases = development_cases()
-    review = reviewed(cases)
+    cases = development_cases(40)
+    review = reviewed(cases, sample_size=40)
     first = next(
         c["pair_id"] for c in review["candidates"] if c["kind"] == "nearest_neighbour"
     )
-    review = reviewed(cases, overrides={first: "duplicate"})
+    initial_counts = len(review["candidates"]) - 40
+    review = reviewed(cases, sample_size=40, overrides={first: "duplicate"})
     result = evaluate_reviewed_pairs(
         review, cases, bag_of_words_embedder(), threshold=0.8
     )
 
-    assert result["label_counts"] == {"duplicate": 26, "not_duplicate": 24}
+    assert result["label_counts"] == {
+        "duplicate": 41,
+        "not_duplicate": initial_counts - 1,
+    }
     assert first in result["missed_duplicates"]
 
 
@@ -531,3 +535,471 @@ def test_semantically_filtered_data_is_refused(status):
 @pytest.mark.parametrize("report", [{"semantic_near_duplicate_scan": "not_run"}, {}])
 def test_unfiltered_data_is_accepted(report):
     ensure_not_semantically_filtered(report)
+
+
+# Review regressions -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "similarity",
+    [0.9499996, math.nextafter(0.95, 0), 0.95, math.nextafter(0.95, 1), 0.9500004],
+)
+@pytest.mark.parametrize("edited_label", ["duplicate", "not_duplicate"])
+def test_validation_decides_using_full_precision(similarity, edited_label):
+    cases = development_cases()
+    review = reviewed(cases)
+    for candidate in review["candidates"]:
+        candidate["label"] = (
+            edited_label
+            if candidate["kind"] == "edited_copy"
+            else "not_duplicate"
+            if edited_label == "duplicate"
+            else "duplicate"
+        )
+    original_texts = {c.text for c in cases}
+
+    class BoundaryEmbedder:
+        def embed_documents(self, documents):
+            return [
+                axis(0)
+                if d.text in original_texts
+                else with_similarity(axis(0), similarity)
+                for d in documents
+            ]
+
+        def manifest(self):
+            return MANIFEST
+
+    result = evaluate_reviewed_pairs(review, cases, BoundaryEmbedder())
+    edits = {c["pair_id"] for c in review["candidates"] if c["kind"] == "edited_copy"}
+    accepted = bool(
+        find_similar_pairs(["a", "b"], [axis(0), with_similarity(axis(0), similarity)])
+    )
+    errors = result[
+        "missed_duplicates" if edited_label == "duplicate" else "flagged_non_duplicates"
+    ]
+    should_error = not accepted if edited_label == "duplicate" else accepted
+    assert edits.intersection(errors) == (edits if should_error else set())
+    assert all(
+        p["similarity"] == similarity
+        for p in result["pairs"]
+        if p["kind"] == "edited_copy"
+    )
+
+
+def reciprocal(candidate, pair_id):
+    return {
+        **candidate,
+        "pair_id": pair_id,
+        "post_id": candidate["other_id"],
+        "other_id": candidate["post_id"],
+        "title": candidate["other_title"],
+        "other_title": candidate["title"],
+        "text": candidate["other_text"],
+        "other_text": candidate["text"],
+    }
+
+
+def test_repeated_and_reciprocal_pairs_count_once_and_order_is_stable():
+    cases = development_cases()
+    review = reviewed(cases)
+    expected = evaluate_reviewed_pairs(review, cases, bag_of_words_embedder())
+    neighbour = next(
+        c for c in review["candidates"] if c["kind"] == "nearest_neighbour"
+    )
+    review["candidates"].extend(
+        [reciprocal(neighbour, "z-reciprocal"), {**neighbour, "pair_id": "z-repeat"}]
+    )
+    review["candidates"].reverse()
+    assert evaluate_reviewed_pairs(review, cases, bag_of_words_embedder()) == expected
+
+
+def test_ten_pairs_cannot_satisfy_twenty_pair_minimum_via_reciprocals():
+    cases = development_cases()
+    review = reviewed(cases)
+    edits = [c for c in review["candidates"] if c["kind"] == "edited_copy"]
+    nearest = [c for c in review["candidates"] if c["kind"] == "nearest_neighbour"][:10]
+    review["candidates"] = (
+        edits + nearest + [reciprocal(c, f"reverse:{i}") for i, c in enumerate(nearest)]
+    )
+    with pytest.raises(ValueError, match="'not_duplicate': 10"):
+        evaluate_reviewed_pairs(review, cases, bag_of_words_embedder())
+
+
+def test_conflicting_reciprocal_labels_are_rejected():
+    cases = development_cases()
+    review = reviewed(cases)
+    neighbour = next(
+        c for c in review["candidates"] if c["kind"] == "nearest_neighbour"
+    )
+    review["candidates"].append(
+        {**reciprocal(neighbour, "reverse"), "label": "duplicate"}
+    )
+    with pytest.raises(ValueError, match="Conflicting labels"):
+        evaluate_reviewed_pairs(review, cases, bag_of_words_embedder())
+
+
+def test_changed_neighbour_evidence_is_rejected():
+    cases = development_cases()
+    review = reviewed(cases)
+    neighbour = next(
+        c for c in review["candidates"] if c["kind"] == "nearest_neighbour"
+    )
+    neighbour["other_text"] += " changed"
+    with pytest.raises(ValueError, match="Neighbour changed"):
+        evaluate_reviewed_pairs(review, cases, bag_of_words_embedder())
+
+
+def historical_runs(seed=42):
+    train, test = pipeline_rows()
+    options = {
+        "source_revision": "synthetic",
+        "golden_size": 2,
+        "development_size": 1,
+        "golden_minimums": {},
+        "seed": seed,
+        "split_strategy": "combined_stratified",
+    }
+    before = prepare(train, test, **options)
+    after = prepare(
+        train,
+        test,
+        **options,
+        semantic_dedup=semantic_deduplicator(bag_of_words_embedder(), threshold=0.9),
+    )
+    return before, after
+
+
+@pytest.mark.parametrize("seed", [42, 15])
+def test_historical_development_and_its_survivor_are_excluded_after_reload(
+    tmp_path, seed
+):
+    from asshole_ai_detector.data.semantic_provenance import (
+        select_semantic_golden,
+        tuning_inventory,
+    )
+    from asshole_ai_detector.evaluation.golden_selection import select_golden_candidates
+
+    before, after = historical_runs(seed)
+    inventory = tuning_inventory(before)
+    historical = set(inventory["development_ids"])
+    unsafe = historical | {
+        d.duplicate_of for d in after.semantic.duplicates if d.post_id in historical
+    }
+    # Reproduce the original public workflow: final split alone loses history.
+    assert unsafe & {c.case_id for c in select_golden_candidates(after.splits).selected}
+    export_prepared(before, tmp_path / "before")
+    export_prepared(after, tmp_path / "after")
+    path = tmp_path / "before" / "semantic_tuning_inventory.json"
+    path.write_text(json.dumps(inventory))
+    details = json.loads((tmp_path / "after" / "semantic_duplicates.json").read_text())
+    selection, audit = select_semantic_golden(
+        load_prepared(tmp_path / "after"),
+        [(load_prepared(tmp_path / "before"), json.loads(path.read_text()))],
+        details,
+    )
+    assert not unsafe & {c.case_id for c in selection.selected}
+    assert unsafe <= set(audit["excluded_ids"])
+    assert (
+        after.report["semantic_deduplication"]["leakage_check"]["cross_partition_pairs"]
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "missing_history",
+        "changed_inventory",
+        "missing_removed",
+        "changed_threshold",
+        "changed_revision",
+        "changed_payload",
+    ],
+)
+def test_semantic_handoff_fails_closed(problem):
+    from asshole_ai_detector.data.semantic_provenance import (
+        select_semantic_golden,
+        tuning_inventory,
+    )
+
+    before, after = historical_runs()
+    inventory = tuning_inventory(before)
+    histories = [(before, inventory)]
+    details = after.semantic.details()
+    if problem == "missing_history":
+        histories = []
+    elif problem == "changed_inventory":
+        inventory["development_ids"] = []
+    elif problem == "missing_removed":
+        details["excluded"].pop()
+    elif problem == "changed_threshold":
+        details["threshold"] = 0.8
+    elif problem == "changed_revision":
+        details["embedding"] = {**details["embedding"], "revision": "different"}
+    else:
+        after.splits.held_out[0].title += " changed"
+    with pytest.raises(ValueError):
+        select_semantic_golden(after, histories, details)
+
+
+@pytest.mark.parametrize("setting", ["threshold", "embedding"])
+def test_semantic_audit_binds_configuration_without_changing_split_manifest(setting):
+    from asshole_ai_detector.data.semantic_provenance import (
+        select_semantic_golden,
+        tuning_inventory,
+    )
+
+    before, after = historical_runs()
+    histories = [(before, tuning_inventory(before))]
+    _, first = select_semantic_golden(after, histories, after.semantic.details())
+    manifest_id = after.splits.manifest.manifest_id
+    if setting == "threshold":
+        after.semantic.threshold = 0.91
+        after.report["semantic_deduplication"]["threshold"] = 0.91
+    else:
+        after.semantic.embedding = {**after.semantic.embedding, "revision": "other"}
+        after.report["semantic_deduplication"]["embedding"] = after.semantic.embedding
+    _, second = select_semantic_golden(after, histories, after.semantic.details())
+    assert first["audit_id"] != second["audit_id"]
+    assert after.splits.manifest.manifest_id == manifest_id
+
+
+def test_multiple_tuning_runs_are_unioned():
+    from asshole_ai_detector.data.semantic_provenance import (
+        select_semantic_golden,
+        tuning_inventory,
+    )
+
+    before, after = historical_runs(42)
+    earlier, _ = historical_runs(1)
+    selection, audit = select_semantic_golden(
+        after,
+        [(before, tuning_inventory(before)), (earlier, tuning_inventory(earlier))],
+        after.semantic.details(),
+    )
+    historical = (
+        before.splits.manifest.development_ids | earlier.splits.manifest.development_ids
+    )
+    assert historical <= set(audit["excluded_ids"])
+    assert not historical & {c.case_id for c in selection.selected}
+
+
+def test_audit_verification_rejects_tampering_and_other_semantic_settings():
+    from asshole_ai_detector.data.semantic_provenance import (
+        select_semantic_golden,
+        tuning_inventory,
+        verify_semantic_audit,
+    )
+
+    before, after = historical_runs()
+    details = after.semantic.details()
+    _, audit = select_semantic_golden(
+        after, [(before, tuning_inventory(before))], details
+    )
+    verify_semantic_audit(audit, after, details)
+    with pytest.raises(ValueError, match="differs"):
+        verify_semantic_audit(audit, after, {**details, "threshold": 0.8})
+    audit["excluded_ids"] = []
+    with pytest.raises(ValueError, match="checksum"):
+        verify_semantic_audit(audit, after, details)
+
+
+def test_synthetic_cli_workflow_persists_and_consumes_tuning_inventory(
+    tmp_path, monkeypatch
+):
+    import runpy
+    import sys
+
+    from asshole_ai_detector.data.semantic_provenance import verify_semantic_audit
+
+    # Public preparation, candidate generation/review, threshold evaluation,
+    # semantic preparation/repartition and guarded EVAL-01 selection.
+    cases = development_cases(80)
+    rows = [raw_row(c.post_id, c.text.split()) for c in cases]
+    options = {
+        "source_revision": "synthetic",
+        "golden_size": 10,
+        "development_size": 50,
+        "golden_minimums": {},
+        "development_minimums": {},
+        "split_strategy": "combined_stratified",
+    }
+    before = prepare(rows[:40], rows[40:], **options)
+    first = tmp_path / "preliminary"
+    export_prepared(before, first)
+    review_path = tmp_path / "review.json"
+    validator = runpy.run_path("scripts/validate_semantic_threshold.py")["main"]
+    monkeypatch.setitem(
+        validator.__globals__,
+        "load_qwen3_embedder",
+        lambda config: bag_of_words_embedder(),
+    )
+    for step in ("candidates", "evaluate"):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "validate",
+                step,
+                "--data-dir",
+                str(first),
+                "--review",
+                str(review_path),
+                "--sample-size",
+                "50",
+                "--threshold",
+                ".8",
+            ],
+        )
+        validator()
+        if step == "candidates":
+            assert (first / "semantic_tuning_inventory.json").exists()
+            review = json.loads(review_path.read_text())
+            for candidate in review["candidates"]:
+                candidate["label"] = (
+                    "duplicate"
+                    if candidate["kind"] == "edited_copy"
+                    else "not_duplicate"
+                )
+            review_path.write_text(json.dumps(review))
+    validation = json.loads((first / "semantic_threshold_validation.json").read_text())
+    assert validation["passed"]
+    final = prepare(
+        rows[:40],
+        rows[40:],
+        **options,
+        seed=7,
+        semantic_dedup=semantic_deduplicator(bag_of_words_embedder(), threshold=0.8),
+    )
+    last = tmp_path / "final"
+    export_prepared(final, last)
+    output = tmp_path / "golden"
+    selector = runpy.run_path("scripts/select_semantic_golden.py")["main"]
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "select",
+            "--data-dir",
+            str(last),
+            "--tuning-dir",
+            str(first),
+            "--output-dir",
+            str(output),
+        ],
+    )
+    selector()
+    audit = json.loads((output / "semantic_selection_audit.json").read_text())
+    selected = json.loads((output / "golden_candidates.json").read_text())
+    assert (
+        not {c["case_id"] for c in selected["candidates"]}
+        & before.splits.manifest.development_ids
+    )
+    assert set(audit["excluded_ids"]) == before.splits.manifest.development_ids
+    verify_semantic_audit(audit, load_prepared(last), final.semantic.details())
+    with pytest.raises(FileExistsError):
+        selector()
+    (first / "semantic_tuning_inventory.json").unlink()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "select",
+            "--data-dir",
+            str(last),
+            "--tuning-dir",
+            str(first),
+            "--output-dir",
+            str(tmp_path / "missing"),
+        ],
+    )
+    with pytest.raises(FileNotFoundError):
+        selector()
+
+
+def test_candidate_builder_collapses_mutual_nearest_neighbours():
+    cases = development_cases(20)
+    vectors = {c.post_id: axis(i // 2, 10) for i, c in enumerate(cases)}
+    review = build_review_candidates(cases, VectorEmbedder(vectors), sample_size=20)
+    nearest = [c for c in review["candidates"] if c["kind"] == "nearest_neighbour"]
+    assert len(nearest) == 10
+    assert len({tuple(sorted((c["post_id"], c["other_id"]))) for c in nearest}) == 10
+    assert (
+        build_review_candidates(cases[::-1], VectorEmbedder(vectors), sample_size=20)
+        == review
+    )
+
+
+def test_register_tuning_needs_no_model_and_refuses_changed_inventory(
+    tmp_path, monkeypatch
+):
+    import runpy
+    import sys
+
+    before, _ = historical_runs()
+    export_prepared(before, tmp_path)
+    main = runpy.run_path("scripts/validate_semantic_threshold.py")["main"]
+
+    def no_model(config):
+        raise AssertionError("Registration must not load a model")
+
+    monkeypatch.setitem(main.__globals__, "load_qwen3_embedder", no_model)
+    monkeypatch.setattr(
+        sys, "argv", ["validate", "register", "--data-dir", str(tmp_path)]
+    )
+    main()
+    main()  # Idempotent registration of the same inventory.
+    path = tmp_path / "semantic_tuning_inventory.json"
+    inventory = json.loads(path.read_text())
+    inventory["development_ids"] = []
+    path.write_text(json.dumps(inventory))
+    with pytest.raises(ValueError, match="Persisted tuning inventory differs"):
+        main()
+
+
+def test_transitive_tuning_duplicate_excludes_its_group_survivor():
+    from asshole_ai_detector.data.semantic_provenance import (
+        select_semantic_golden,
+        tuning_inventory,
+    )
+
+    rows = [raw_row(name, story_words(name)) for name in ("a", "b", "c", "d", "e", "f")]
+    vectors = {
+        "a": axis(0),
+        "b": unit(1, 0.25, 0, 0, 0, 0, 0, 0),
+        "c": unit(1, 0.6, 0, 0, 0, 0, 0, 0),
+        "d": axis(3),
+        "e": axis(4),
+        "f": axis(5),
+    }
+    options = {
+        "source_revision": "synthetic",
+        "golden_size": 2,
+        "development_size": 3,
+        "golden_minimums": {},
+        "split_strategy": "combined_stratified",
+    }
+    # Use a reproducible preliminary split that exposes c (transitively linked to a).
+    before = next(
+        p
+        for seed in range(20)
+        if "c"
+        in (
+            p := prepare([], rows, **options, seed=seed)
+        ).splits.manifest.development_ids
+    )
+    final = prepare(
+        [],
+        rows,
+        **{**options, "development_size": 1},
+        semantic_dedup=semantic_deduplicator(VectorEmbedder(vectors)),
+    )
+    assert (
+        next(d for d in final.semantic.duplicates if d.post_id == "c").reason
+        == "transitive_semantic_duplicate"
+    )
+    _, audit = select_semantic_golden(
+        final, [(before, tuning_inventory(before))], final.semantic.details()
+    )
+    assert {"a", "c"} <= set(audit["excluded_ids"])

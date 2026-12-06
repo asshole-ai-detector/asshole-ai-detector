@@ -32,7 +32,6 @@ from .deduplication import (
     _as_matrix,
     _check_threshold,
     _dot,
-    _round,
     embed_in_chunks,
 )
 
@@ -106,7 +105,7 @@ def build_review_candidates(
     sample_size: int = DEFAULT_SAMPLE_SIZE,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Candidate pairs for human review, two per sampled development post.
+    """Candidate pairs for human review, at most two per sampled development post.
 
     PRIVATE: the result contains narratives so reviewers can judge the pairs.
     Keep it under ``artifacts/`` and out of Git. It holds no similarity scores.
@@ -125,6 +124,7 @@ def build_review_candidates(
     row_of = {case.post_id: index for index, case in enumerate(cases)}
     by_id = {case.post_id: case for case in cases}
     candidates = []
+    seen_neighbours: set[tuple[str, str]] = set()
     for case in sampled:
         own = vectors[row_of[case.post_id]]
         nearest_id = max(
@@ -145,6 +145,10 @@ def build_review_candidates(
                 "label": "",
             }
         )
+        pair_key = tuple(sorted((case.post_id, nearest_id)))
+        if pair_key in seen_neighbours:
+            continue
+        seen_neighbours.add(pair_key)
         candidates.append(
             {
                 "pair_id": f"nearest:{case.post_id}",
@@ -203,6 +207,37 @@ def evaluate_reviewed_pairs(
         ):
             raise ValueError(f"{candidate['pair_id']}: post text changed since review")
 
+    # Stable identities, independent of reviewer-supplied pair IDs or direction.
+    unique = {}
+    for candidate in sorted(candidates, key=lambda c: c["pair_id"]):
+        kind = candidate["kind"]
+        source = by_id[candidate["post_id"]]
+        if candidate["title"] != source.title or candidate["text"] != source.text:
+            raise ValueError(f"{candidate['pair_id']}: post changed since review")
+        if kind == "nearest_neighbour":
+            other_id = candidate["other_id"]
+            if other_id is None or other_id == source.post_id:
+                raise ValueError("Nearest-neighbour pairs need two distinct posts")
+            other = by_id[other_id]
+            if (candidate["other_title"], candidate["other_text"]) != (
+                other.title,
+                other.text,
+            ):
+                raise ValueError("Neighbour changed since review")
+            key = (kind, *sorted((source.post_id, other_id)))
+        elif kind == "edited_copy" and candidate["other_id"] is None:
+            key = (
+                kind,
+                source.post_id,
+                candidate["other_title"],
+                candidate["other_text"],
+            )
+        else:
+            raise ValueError("Unknown pair kind or invalid edited-copy identity")
+        if key in unique and unique[key]["label"] != candidate["label"]:
+            raise ValueError("Conflicting labels for the same pair")
+        unique.setdefault(key, candidate)
+    candidates = list(unique.values())
     counts = {label: sum(c["label"] == label for c in candidates) for label in LABELS}
     short = [label for label, n in counts.items() if n < MIN_PAIRS_PER_LABEL]
     if short:
@@ -236,7 +271,7 @@ def evaluate_reviewed_pairs(
                 "post_id": candidate["post_id"],
                 "other_id": candidate["other_id"],
                 "label": candidate["label"],
-                "similarity": _round(_dot(own, other)),
+                "similarity": _dot(own, other),
             }
         )
 

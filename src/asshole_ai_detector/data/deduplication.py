@@ -327,8 +327,9 @@ def deduplicate_semantic(
 
     Pass the exact-deduplicated cases of ALL provider partitions, before
     splitting, with one vector per case in the same order. The kept record is
-    chosen like exact deduplication: preferred IDs first (original test posts,
-    the source of Golden and development records), then the smallest post ID.
+    chosen like exact deduplication: preferred IDs first (original provider test
+    posts), then the smallest post ID. Under combined stratification, provider
+    origin does not determine the final Golden/development partition.
     The result does not depend on input order.
     """
     if len(cases) != len(vectors):
