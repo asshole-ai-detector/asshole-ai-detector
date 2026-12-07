@@ -18,6 +18,10 @@ def main() -> None:
     parser.add_argument("--prepared-dir", type=Path, required=True)
     parser.add_argument("--index-root", type=Path, default=DEFAULT_INDEX_ROOT)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    parser.add_argument(
+        "--semantic-audit", type=Path,
+        help="RAG-04 semantic_selection_audit.json for evaluation-safe indexing",
+    )
     parser.add_argument("--seed", type=int)
     parser.add_argument("--max-per-top-verdict", type=int)
     args = parser.parse_args()
@@ -37,6 +41,7 @@ def main() -> None:
         embedding_config=EmbeddingConfig.from_mapping(rag),
         sampling=sampling,
         expected_source=(source["hf_dataset"], source["revision"]),
+        semantic_audit=args.semantic_audit,
     )
     print(generation)
     print((generation / "build_report.json").read_text(encoding="utf-8"))
