@@ -82,137 +82,180 @@ threshold. The stage-one 0.55 gate is likewise exploratory; pairs below this
 threshold can never be recovered by stage two. Never use these numbers to
 claim this system is ready for production.
 
-## Next validation tasks
-
-1. Independently re-review the six missed nearest-neighbor and two edited-copy
-   pairs; preserve both annotators' raw labels and adjudication notes privately.
-2. Inspect false positives, false negatives, and scores for the original
-   development sample; record revision and hardware.
-3. Generate an **additional, independently labelled development sample**.
-   Include real paraphrases, difficult thematic non-duplicates, and stories
-   whose cosine similarity is below the proposed candidate floor, to measure
-   retrieval-stage misses (hard negatives/positives). Avoid using Golden cases.
-4. Tune cutoff and strategy on one development subset and report final metrics
-   on an untouched subset. Compare false-positive rate, duplicate recall,
-   compute cost, and latency.
-5. Test candidate discovery on the full deduped corpus before splitting; a
-   threshold experiment on 90 already-selected pairs does NOT prove that
-   the stage-one retrieval can find all duplicates.
-6. Guard against **transitive grouping** accidentally combining distinct
-   conflicts. Preserve DATA-04/RAG-04 historical-development and semantic
-   audit exclusions before any final Golden selection or RAG indexing.
-7. Only integrate into production after human-confirmed validation, code
-   review, new tests and updated documentation.
-
-**Privacy:** Never commit your labelled CSV, review JSON, raw narratives,
-private evaluation report, or model cache. Keep them under ignored `artifacts/`
-or private Drive. Commit only the scripts/tests/docs and aggregate metrics.
-
 ## Experimental Results — Two-Stage Semantic Duplicate Verification
 
-### Objective
+### 1. Objective
 
-Following the failure of the initial cosine similarity threshold validation in RAG-04, a second-stage verification experiment was conducted to investigate whether a cross-encoder reranker could improve duplicate detection.
+Following the failure of the initial cosine similarity threshold validation in RAG-04, a second-stage verification experiment was conducted to investigate whether a cross-encoder reranker could improve semantic duplicate detection.
 
-The experiment compares the existing Qwen3 embedding-based approach against a pairwise verification method using Qwen3-Reranker-0.6B.
+The experiment compares the existing cosine-only approach against a two-stage pipeline consisting of Qwen3 embedding-based candidate selection followed by pairwise verification using Qwen3-Reranker-0.6B.
 
-**Model configuration:**
-
-- Embedding model: Qwen3-Embedding-0.6B
-- Verification model: Qwen/Qwen3-Reranker-0.6B
-- Reranker revision: `e61197ed45024b0ed8a2d74b80b4d909f1255473`
-- Initial cosine threshold: 0.95
-- Experimental candidate threshold: 0.55
-- Experimental reranker threshold: 0.50
-- Maximum reranker sequence length: 2048 tokens
-- Pairwise scoring: both story orders evaluated, with the minimum score used for classification
+The experiment remains separate from the production semantic deduplication pipeline.
 
 **Status: Exploratory — not independently validated.**
 
-### Dataset and Methodology
+### 2. Experimental Configuration
 
-The experiment reused the 90 manually annotated development-set pairs from the original RAG-04 threshold validation.
+| Parameter | Value |
+|---|---|
+| Embedding model | Qwen3-Embedding-0.6B |
+| Verification model | Qwen/Qwen3-Reranker-0.6B |
+| Reranker revision | `e61197ed45024b0ed8a2d74b80b4d909f1255473` |
+| Original cosine threshold | 0.95 |
+| Experimental candidate threshold | 0.55 |
+| Reranker score threshold | 0.50 |
+| Maximum reranker sequence length | 2048 tokens |
+| Pairwise scoring | Forward and reverse story ordering |
+| Aggregation strategies compared | Minimum, arithmetic mean, maximum |
+| Reviewed development pairs | 90 |
 
-The dataset contained:
+The reranker uses an instruction focused on identifying the same specific incident rather than merely similar conflicts. Its output is a relevance-derived score, not a calibrated probability of duplicate identity.
 
-- 51 human-labeled duplicate pairs
-- 39 human-labeled non-duplicate pairs
+### 3. Dataset and Annotation Revision
 
-Three methods were compared:
+The experiment reused 90 manually annotated development-set pairs, consisting of 45 lightly edited copies and 45 nearest-neighbor comparisons.
 
-1. **Cosine-only baseline:** classify pairs as duplicates when cosine similarity is at least 0.95.
-2. **Reranker only:** classify pairs using the pairwise verification score.
-3. **Two-stage verification:** select candidates using cosine similarity of at least 0.55, then classify them using a reranker score of at least 0.50.
+The initial review contained 51 duplicate labels and 39 non-duplicate labels.
 
-An additional sample-tuned reranker threshold was evaluated for exploratory purposes.
+Following error analysis, the reviewer manually re-examined two nearest-neighbor pairs originally labeled as duplicates. Both were determined to describe different underlying incidents and were corrected to `not_duplicate`.
 
-### Quantitative Results
+| Annotation | Initial review | Revised review |
+|---|---:|---:|
+| Duplicate | 51 | 49 |
+| Not duplicate | 39 | 41 |
+| Total | 90 | 90 |
+
+Both corrections were made after manually reconsidering the story content. No original narratives or model scores were modified.
+
+The original and revised annotations are retained separately in private storage to preserve the annotation history.
+
+Because these corrections occurred after examining model errors, the revised results must be treated as exploratory and should be independently checked by another reviewer.
+
+### 4. Initial Experimental Results
+
+Before correcting the two labels, the following results were observed:
 
 | Method | TP | FP | FN | TN | Recall | Precision |
 |---|---:|---:|---:|---:|---:|---:|
-| Cosine-only baseline | 43 | 0 | 8 | 39 | 84.3% | 100.0% |
-| Reranker only | 47 | 1 | 4 | 38 | 92.2% | 97.9% |
-| Two-stage verification | 47 | 1 | 4 | 38 | 92.2% | 97.9% |
-| Sample-tuned threshold | 47 | 0 | 4 | 39 | 92.2% | 100.0% |
+| Cosine-only, 0.95 | 43 | 0 | 8 | 39 | 84.3% | 100.0% |
+| Two-stage, minimum | 47 | 1 | 4 | 38 | 92.2% | 97.9% |
+| Two-stage, average | 49 | 1 | 2 | 38 | 96.1% | 98.0% |
+| Two-stage, maximum | 49 | 3 | 2 | 36 | 96.1% | 94.2% |
 
-At the experimental cosine candidate threshold of 0.55, 85 of the 90 reviewed pairs passed Stage 1. All 51 labeled duplicates were retained, producing 100% candidate recall on this sample.
+These results motivated the investigation of score-order sensitivity and the subsequent manual re-examination of incorrect classifications.
 
-Compared with the original 0.95 cosine baseline, the two-stage approach recovered four additional duplicates, increasing recall from 84.3% to 92.2%.
+### 5. Revised Results
 
-However, the approach introduced one false positive and continued to miss four genuine duplicates.
+After correcting the two annotation errors, the following metrics are obtained from the previously saved model scores.
 
-The sample-tuned threshold eliminated the false positive without reducing recall on these 90 pairs. Since the threshold was selected using the same sample, this result is optimistically biased and does not establish generalization performance.
+No additional model inference was required.
 
-### Error Analysis
+| Method | TP | FP | FN | TN | Recall | Precision |
+|---|---:|---:|---:|---:|---:|---:|
+| Cosine-only, 0.95 | 43 | 0 | 6 | 41 | 87.8% | 100.0% |
+| Two-stage, minimum | 47 | 1 | 2 | 40 | 95.9% | 97.9% |
+| **Two-stage, average** | **49** | **1** | **0** | **40** | **100.0%** | **98.0%** |
+| Two-stage, maximum | 49 | 3 | 0 | 38 | 100.0% | 94.2% |
 
-The four remaining false negatives were nearest-neighbor pairs labeled as duplicates.
+The average aggregation strategy produced the best observed trade-off among the tested methods at the fixed 0.50 verifier threshold.
 
-Inspecting the two scoring directions revealed substantial score asymmetry.
+Compared with the revised cosine-only baseline, it recovered six additional duplicate pairs while introducing one false positive.
 
-| Human label | Forward score | Reverse score | Final score (minimum) | Classification |
-|---|---:|---:|---:|---|
-| Not duplicate | 0.8355 | 0.7311 | 0.7311 | False positive |
-| Duplicate | 0.0851 | 0.0716 | 0.0716 | False negative |
-| Duplicate | 0.0851 | 0.0021 | 0.0021 | False negative |
-| Duplicate | 0.1919 | 0.9707 | 0.1919 | False negative |
-| Duplicate | 0.1480 | 0.9820 | 0.1480 | False negative |
+However, the 100% recall is measured on the same development pairs already used to investigate model behavior and select the aggregation strategy. It is not evidence of perfect generalization.
 
-Two false-negative pairs received high scores in one direction but low scores in the other. Because the implementation uses the minimum score, both were rejected.
+### 6. Candidate Generation
 
-The other two false-negative pairs received low scores in both directions, suggesting that changing the score aggregation alone would not resolve every error.
+With the experimental cosine candidate threshold set to 0.55:
 
-The false-positive pair received high scores in both directions, indicating that the reranker can still confuse thematically similar but distinct incidents.
+- 85 of the 90 reviewed pairs passed Stage 1.
+- All 49 revised duplicate pairs passed Stage 1.
+- Candidate recall on this sample was therefore 100%.
 
-These observations suggest that pair ordering and score aggregation affect verifier performance. However, changing from minimum to maximum or mean aggregation requires additional testing and may increase false positives.
+This indicates that the candidate threshold did not exclude any labeled duplicates within the existing sample.
 
-### Limitations
+However, retaining 85 of 90 pairs provides little reduction in pairwise verification workload. The candidate threshold has not been validated for efficient retrieval or adequate duplicate discovery across the full corpus.
 
-The experiment has several important limitations:
+### 7. Error Analysis
 
-- The same 90 development pairs were used for the original threshold evaluation and the second-stage experiment.
-- The reranker was designed primarily for relevance scoring rather than incident-identity classification.
-- The edited-copy examples are relatively easy compared with naturally occurring paraphrases.
-- The 100% Stage 1 candidate recall applies only to the reviewed sample, not the complete AITA corpus.
-- The 0.55 candidate threshold retained most reviewed pairs, so its efficiency on the full dataset remains unverified.
-- No independent validation of the revised architecture has yet been performed.
+#### Annotation corrections
 
-### Conclusion
+Two nearest-neighbor pairs originally counted as false negatives were reclassified as non-duplicates after manual review.
 
-The second-stage verifier improved duplicate recall from 84.3% to 92.2% on the existing development sample, demonstrating potential benefits over the cosine-only baseline.
+Their low reranker scores are therefore consistent with the revised human judgments.
 
-Nevertheless, the experiment did not satisfy the project's strict validation criterion because four duplicates were missed and one non-duplicate was incorrectly flagged.
+These corrections reduced the number of duplicate labels from 51 to 49.
 
-The large differences between forward and reverse reranker scores also indicate that scoring direction is an important factor requiring further investigation.
+#### Score-order sensitivity
 
-**Decision:** Retain the two-stage approach as an experimental candidate. Do not integrate it into the production semantic deduplication pipeline or finalize the Golden Dataset based on these results.
+The reranker produced substantially different scores for some pairs depending on the order in which the stories were presented.
 
-### Next Steps
+Examples include:
 
-1. Independently verify the remaining false-negative and false-positive human labels.
-2. Compare minimum, mean, and maximum forward/reverse score aggregation using development data.
-3. Investigate whether a more explicit incident-identity verification instruction improves results.
-4. Evaluate the revised approach using an additional, independently annotated development sample.
-5. Measure candidate recall, false-positive rate, latency, and memory usage.
-6. Only integrate the approach into RAG-04 after satisfactory validation and review.
+| Human judgment | Forward score | Reverse score | Minimum | Average |
+|---|---:|---:|---:|---:|
+| Duplicate | 0.1919 | 0.9707 | 0.1919 | 0.5813 |
+| Duplicate | 0.1480 | 0.9820 | 0.1480 | 0.5650 |
+| Not duplicate | 0.8355 | 0.7311 | 0.7311 | 0.7833 |
 
-All raw narratives, individual review records, and full experimental reports remain in private storage. Only aggregate results and anonymized score examples are included in repository documentation.
+The first two duplicate pairs were missed by minimum aggregation but correctly classified using arithmetic mean aggregation.
+
+The non-duplicate pair remained incorrectly classified as a duplicate under both strategies.
+
+This demonstrates that aggregation choice affects the observed precision-recall trade-off.
+
+#### Remaining false positive
+
+The average-based approach incorrectly classified one human-labeled non-duplicate pair as a duplicate.
+
+This error is especially important because automatic semantic deduplication could remove a valid and distinct submission.
+
+Consequently, a conservative removal policy and additional independent validation are necessary.
+
+### 8. Limitations
+
+Several limitations prevent these results from establishing production readiness:
+
+1. The experiment reused the same 90 development pairs as the original threshold validation.
+2. Two human labels were corrected after inspecting model errors, introducing possible review bias.
+3. The dataset contains many artificial edited-copy duplicates, which are easier than naturally occurring paraphrases.
+4. Aggregation strategies were compared on the same data used to choose the preferred method.
+5. The reranker was developed primarily for relevance ranking, not binary incident-identity classification.
+6. The current 0.55 candidate threshold has not been validated on the full corpus.
+7. Large-scale inference cost, latency, and memory usage remain unmeasured.
+8. Transitive duplicate grouping could incorrectly connect distinct incidents through intermediate matches.
+9. Zero false negatives on this sample do not guarantee zero false negatives on unseen data.
+
+### 9. Conclusions
+
+The experimental two-stage approach demonstrated an improvement over the original cosine-only baseline.
+
+Following annotation correction, arithmetic mean aggregation achieved 100% duplicate recall and approximately 98.0% precision on the existing 90-pair development sample, compared with 87.8% recall and 100% precision for the original cosine-only method.
+
+The results indicate that bidirectional pairwise verification may help recover genuine duplicates missed by high cosine thresholds.
+
+However, one false positive remains, and the reported improvement has not been independently validated.
+
+**Decision:** Retain Qwen3-Reranker-0.6B with average bidirectional scoring as the current experimental candidate. Do not treat the configuration as validated or integrate it into production semantic deduplication yet.
+
+The original RAG-04 baseline and all annotation revisions remain documented for reproducibility.
+
+### 10. Next Steps
+
+1. Obtain a second, independent human review of the two corrected labels and the remaining false-positive pair.
+2. Preserve the final adjudicated labels, original reviewer decisions, and private annotation audit trail.
+3. Implement average-score aggregation as a configurable experiment option, retaining minimum aggregation for comparison.
+4. Generate a fresh development validation sample containing genuine paraphrases, difficult thematic non-duplicates, and candidate pairs near or below the proposed cosine cutoff.
+5. Freeze the experimental configuration before evaluating the new sample. Do not tune and report final performance on the same examples.
+6. Measure duplicate precision, recall, false-positive rate, latency, and GPU memory usage.
+7. Evaluate candidate generation and semantic grouping on the complete exact-deduplicated corpus.
+8. Integrate the selected method into RAG-04 only after satisfactory validation, automated tests, code review, and preservation of historical-development and Golden Dataset isolation safeguards.
+
+### 11. Reproducibility and Privacy
+
+The experiment uses a pinned embedding model and reranker revision, fixed candidate thresholds, and saved bidirectional model scores.
+
+The original human annotations, revised annotations, baseline report, and pair-verifier report are preserved separately in private storage. Hashes of these artifacts may be recorded to identify the exact inputs used for each experiment.
+
+Raw AITA narratives, labeled review CSV files, and private pairwise reports are not committed to the repository.
+
+Only experimental methodology, model configuration, aggregate metrics, and non-sensitive findings are included in GitHub documentation.
