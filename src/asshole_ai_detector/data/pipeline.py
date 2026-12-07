@@ -1,14 +1,8 @@
-"""DATA-05: execute DATA-01..04 on the pinned AITA dataset.
+"""DATA-05: integrate DATA-01..04, preserving exact source provenance.
 
-This produces isolated, *preliminary* pools for EVAL-01; it does not select
-200 Golden candidates, nominate missing-context cases or perform semantic scans.
-
-Run from the repository root:
-    uv sync --group data
-    uv run python scripts/prepare_data.py
+This exports preliminary pools, not final Golden decisions or semantic scans.
 """
 
-import argparse
 import json
 from collections import Counter
 from collections.abc import Iterable, Mapping
@@ -20,7 +14,6 @@ from asshole_ai_detector.data.aita_adapter import (
     HF_DATASET,
     HF_REVISION,
     iter_normalized_cases,
-    load_aita_dataset,
 )
 from asshole_ai_detector.data.cleaning import (
     DEFAULT_CLEANING_CONFIG,
@@ -28,12 +21,19 @@ from asshole_ai_detector.data.cleaning import (
     CleaningReport,
     clean_case,
 )
+from asshole_ai_detector.data.consensus import label_cleaned_case
 from asshole_ai_detector.data.deduplication import (
     DeduplicationResult,
     deduplicate_cases,
 )
-from asshole_ai_detector.data.splits import SplitManifest, SplitResult, split_cases
-from asshole_ai_detector.data_processing.consensus import label_cleaned_case
+from asshole_ai_detector.data.splits import (
+    DEFAULT_GOLDEN_MINIMUMS,
+    SplitManifest,
+    SplitResult,
+    SplitStrategy,
+    split_cases,
+    split_manifest_id,
+)
 from asshole_ai_detector.schemas.case import AITACase, NormalizedAITACase
 
 
@@ -50,7 +50,7 @@ def _label_rows(
     *,
     source_index: dict[tuple[str, str], NormalizedAITACase] | None = None,
 ) -> tuple[list[AITACase], int]:
-    """Normalize iterable raw rows; optionally preserve source for eligible test cases.
+    """Normalize iterable raw rows; optionally preserve original rows for either source.
 
     A Hugging Face Dataset is an iterable whose individual rows are dicts.
     `iter_normalized_cases(rows)` therefore accepts a Dataset directly.
@@ -83,29 +83,45 @@ def prepare(
     development_size: int = 500,
     seed: int = 42,
     golden_minimums: Mapping[str, int] | None = None,
+    development_minimums: Mapping[str, int] | None = None,
+    split_strategy: SplitStrategy = "provider_test",
 ) -> PreparedData:
-    """Run DATA-01..04, keeping original eligible test membership and sources.
+    """Clean both provider partitions, deduplicate together, then split.
 
-    Raw rows are injected so tests can run offline, without Hugging Face.
+    ``provider_test`` preserves the old default for existing callers/tests.
+    The CLI explicitly opts into ``combined_stratified`` via configuration.
+    Retain ORIGINAL source rows from both provider partitions, because a
+    combined Golden pool can contain former train records.
     """
     cleaning = CleaningReport()
-    train_cases, n_train = _label_rows(train_rows, cleaning)
-    indexed_test_sources: dict[tuple[str, str], NormalizedAITACase] = {}
-    test_cases, n_test = _label_rows(
-        test_rows, cleaning, source_index=indexed_test_sources
+    train_sources: dict[tuple[str, str], NormalizedAITACase] = {}
+    test_sources: dict[tuple[str, str], NormalizedAITACase] = {}
+    train_cases, n_train = _label_rows(
+        train_rows, cleaning, source_index=train_sources
     )
+    test_cases, n_test = _label_rows(
+        test_rows, cleaning, source_index=test_sources
+    )
+    # Match DATA-04's preferred_ids policy if identical labeled records came
+    # from both original sources: prefer the original test source row.
+    indexed_sources = {**train_sources, **test_sources}
 
-    # Only *eligible* test IDs qualify for held-out membership; this also
-    # ensures every held-out record can be reconciled to its source row.
     test_ids = {case.post_id for case in test_cases}
     dedup: DeduplicationResult = deduplicate_cases(
         [*train_cases, *test_cases], preferred_ids=test_ids
     )
-
     eligible_test_counts = Counter(
         case.derived_fields.consensus_label
         for case in dedup.cases
         if case.post_id in test_ids
+    )
+    eligible_combined_counts = Counter(
+        case.derived_fields.consensus_label for case in dedup.cases
+    )
+    effective_golden_minimums = (
+        dict(DEFAULT_GOLDEN_MINIMUMS)
+        if golden_minimums is None
+        else dict(golden_minimums)
     )
     try:
         splits = split_cases(
@@ -115,26 +131,33 @@ def prepare(
             golden_size=golden_size,
             development_size=development_size,
             seed=seed,
-            golden_minimums=golden_minimums,
+            golden_minimums=effective_golden_minimums,
+            development_minimums=development_minimums,
+            strategy=split_strategy,
         )
     except ValueError as error:
         raise ValueError(
             f"DATA-04 splitting failed: {error}. "
+            f"Eligible combined counts: {dict(sorted(eligible_combined_counts.items()))}; "
             f"Eligible provider-test counts: {dict(sorted(eligible_test_counts.items()))}. "
-            "Check quotas with EVAL-01 rather than silently relaxing them."
+            "Coordinate allocations with EVAL-01 rather than silently relaxing quotas."
         ) from error
 
     golden_sources: dict[str, NormalizedAITACase] = {}
     for case in splits.held_out:
-        source = indexed_test_sources.get((case.post_id, case.model_dump_json()))
+        source = indexed_sources.get((case.post_id, case.model_dump_json()))
         if source is None:
             raise ValueError(
-                f"Held-out case {case.post_id} has no matching eligible original test row"
+                f"Held-out case {case.post_id} has no matching original source row"
             )
         golden_sources[case.post_id] = source
 
     def label_counts(cases: list[AITACase]) -> dict[str, int]:
         return dict(sorted(Counter(c.derived_fields.consensus_label for c in cases).items()))
+
+    def source_counts(cases: list[AITACase]) -> dict[str, int]:
+        count_test = sum(case.post_id in test_ids for case in cases)
+        return {"original_train": len(cases) - count_test, "original_test": count_test}
 
     report: dict[str, Any] = {
         "schema_version": 1,
@@ -143,7 +166,9 @@ def prepare(
         "seed": seed,
         "cleaning_config": asdict(DEFAULT_CLEANING_CONFIG),
         "consensus_threshold": 0.70,
-        "partition_strategy": "provider-test-for-heldout-and-development",
+        "partition_strategy": split_strategy,
+        "golden_minimums": dict(sorted(effective_golden_minimums.items())),
+        "development_minimums": dict(sorted((development_minimums or {}).items())),
         "original_counts": {"train": n_train, "test": n_test},
         "cleaning": cleaning.to_dict(),
         "deduplication": {
@@ -162,7 +187,13 @@ def prepare(
                 "development": label_counts(splits.development),
                 "retrieval": label_counts(splits.retrieval),
             },
+            "source_partition_counts": {
+                "held_out": source_counts(splits.held_out),
+                "development": source_counts(splits.development),
+                "retrieval": source_counts(splits.retrieval),
+            },
             "eligible_test_counts": dict(sorted(eligible_test_counts.items())),
+            "eligible_combined_counts": dict(sorted(eligible_combined_counts.items())),
         },
         "manifest_id": splits.manifest.manifest_id,
         "semantic_near_duplicate_scan": "not_run",
@@ -178,6 +209,7 @@ def _manifest_to_json(manifest: SplitManifest) -> dict[str, Any]:
     return {
         "manifest_id": manifest.manifest_id,
         "source_revision": manifest.source_revision,
+        "strategy": manifest.strategy,
         "held_out_ids": sorted(manifest.held_out_ids),
         "development_ids": sorted(manifest.development_ids),
         "retrieval_ids": sorted(manifest.retrieval_ids),
@@ -194,6 +226,7 @@ def _manifest_from_json(data: Mapping[str, Any]) -> SplitManifest:
     return SplitManifest(
         manifest_id=data["manifest_id"],
         source_revision=data["source_revision"],
+        strategy=data.get("strategy", "provider_test"),
         held_out_ids=frozenset(data["held_out_ids"]),
         development_ids=frozenset(data["development_ids"]),
         retrieval_ids=frozenset(data["retrieval_ids"]),
@@ -236,8 +269,166 @@ def _read_jsonl(path: Path, model: type[AITACase] | type[NormalizedAITACase]) ->
         return [model.model_validate_json(line) for line in file if line.strip()]
 
 
-def load_prepared(output_dir: Path) -> PreparedData:
-    """Restore DATA-04 SplitResult and source rows for EVAL-01."""
+def _reported_counts(value: Any, field: str) -> dict[str, int]:
+    if not isinstance(value, dict) or any(
+        type(count) is not int or count < 0 for count in value.values()
+    ):
+        raise ValueError(f"Invalid preprocessing counts in {field}")
+    return value
+
+
+def _verify_distributions(
+    partitions: dict[str, list[AITACase]], report: dict, strategy: SplitStrategy
+) -> None:
+    stats = report["splits"]
+    retained = partitions.keys() - {"unused_test"}
+    for field in ("label_counts", "source_partition_counts"):
+        table = stats.get(field)
+        if not isinstance(table, dict) or table.keys() != retained:
+            raise ValueError(f"Invalid partition keys in {field}")
+
+    labels = {
+        name: Counter(case.derived_fields.consensus_label for case in cases)
+        for name, cases in partitions.items()
+    }
+    combined_labels = sum(labels.values(), Counter())
+    if _reported_counts(
+        stats.get("eligible_combined_counts"), "eligible_combined_counts"
+    ) != dict(combined_labels):
+        raise ValueError("eligible_combined_counts disagree with exported cases")
+
+    # Unused provider-test cases occur only under the legacy strategy.
+    total_test = len(partitions["unused_test"])
+    for name in sorted(retained):
+        if _reported_counts(stats["label_counts"][name], "label_counts") != dict(
+            labels[name]
+        ):
+            raise ValueError(f"label_counts disagree with {name} cases")
+        sources = _reported_counts(
+            stats["source_partition_counts"][name], "source_partition_counts"
+        )
+        size = len(partitions[name])
+        if (
+            sources.keys() != {"original_train", "original_test"}
+            or sum(sources.values()) != size
+        ):
+            raise ValueError(f"Invalid source_partition_counts for {name}")
+        if strategy == "provider_test" and sources["original_test"] != (
+            0 if name == "retrieval" else size
+        ):
+            raise ValueError(
+                f"source_partition_counts contradict provider_test for {name}"
+            )
+        total_test += sources["original_test"]
+
+    test_labels = _reported_counts(
+        stats.get("eligible_test_counts"), "eligible_test_counts"
+    )
+    if strategy == "provider_test" and test_labels != dict(
+        combined_labels - labels["retrieval"]
+    ):
+        raise ValueError("eligible_test_counts disagree with provider-test cases")
+    # Combined exports carry no per-post provider split. Check the margins
+    # against each other and the number of input rows available from each source.
+    if sum(test_labels.values()) != total_test or any(
+        label not in combined_labels or count > combined_labels[label]
+        for label, count in test_labels.items()
+    ):
+        raise ValueError("eligible_test_counts disagree with label or source totals")
+    original = _reported_counts(report.get("original_counts"), "original_counts")
+    if original.keys() != {"train", "test"} or (
+        total_test > original["test"]
+        or combined_labels.total() - total_test > original["train"]
+    ):
+        raise ValueError("Eligible source counts exceed the reported input inventory")
+
+
+def _verify_export(data: Mapping[str, Any], split: SplitResult, report: dict) -> None:
+    """Check the current export before it is used to publish persistent evidence."""
+    manifest = split.manifest
+    if data.get("strategy") not in ("provider_test", "combined_stratified"):
+        raise ValueError("Missing or unknown split strategy; re-export with DATA-05")
+    if report.get("partition_strategy") != manifest.strategy:
+        raise ValueError("Preprocessing strategy disagrees with the split manifest")
+    for key in ("held_out_ids", "development_ids", "retrieval_ids"):
+        ids = data[key]
+        if not isinstance(ids, list) or any(
+            not isinstance(i, str) or not i.strip() for i in ids
+        ):
+            raise ValueError(f"Invalid manifest inventory: {key}")
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"Duplicate IDs in manifest inventory: {key}")
+    if any(type(size) is not int for size in manifest.partition_sizes):
+        raise ValueError("Invalid partition sizes")
+    if data["exact_groups"] != []:
+        raise ValueError("Expected completed DATA-04 exact deduplication")
+    if data["semantic_groups"] not in (None, []):
+        raise ValueError("Resolve reported semantic groups upstream before indexing")
+    if (
+        manifest.semantic_groups is None
+        and report.get("semantic_near_duplicate_scan") != "not_run"
+    ):
+        raise ValueError("Semantic scan status disagrees with the split manifest")
+    if manifest.semantic_groups == () and report.get(
+        "semantic_near_duplicate_scan"
+    ) in (None, "not_run"):
+        raise ValueError("Semantic scan status disagrees with the split manifest")
+
+    partitions = {
+        "held_out": split.held_out,
+        "development": split.development,
+        "retrieval": split.retrieval,
+        "unused_test": split.unused_test,
+    }
+    unused_ids = {case.post_id for case in split.unused_test}
+    retained = manifest.held_out_ids | manifest.development_ids | manifest.retrieval_ids
+    if len(unused_ids) != len(split.unused_test) or unused_ids & retained:
+        raise ValueError("Duplicate or overlapping unused_test IDs")
+    if manifest.strategy == "combined_stratified" and unused_ids:
+        raise ValueError("Combined split must have an empty unused_test partition")
+    for name, cases in partitions.items():
+        key = "golden_candidate_pool" if name == "held_out" else name
+        count = report["splits"].get(key)
+        if type(count) is not int or count != len(cases):
+            raise ValueError(f"Preprocessing count disagrees with {name} partition")
+    _verify_distributions(partitions, report, manifest.strategy)
+    if (
+        type(split.seed) is not int
+        or type(report.get("schema_version")) is not int
+        or report["schema_version"] != 1
+    ):
+        raise ValueError("Unsupported DATA-05 report schema or invalid split seed")
+    if not all(
+        isinstance(s, str) and s.strip()
+        for s in (report.get("source_dataset"), manifest.source_revision)
+    ):
+        raise ValueError("Missing DATA-05 source provenance")
+    cleaning = asdict(DEFAULT_CLEANING_CONFIG)
+    cleaning["valid_verdicts"] = list(cleaning["valid_verdicts"])
+    if (
+        report.get("cleaning_config") != cleaning
+        or report.get("consensus_threshold") != 0.70
+    ):
+        raise ValueError("Unsupported DATA-05 cleaning or consensus configuration")
+    expected = split_manifest_id(
+        {
+            name: sorted(cases, key=lambda c: c.post_id)
+            for name, cases in partitions.items()
+        },
+        source_revision=manifest.source_revision,
+        seed=split.seed,
+        strategy=manifest.strategy,
+        golden_minimums=report["golden_minimums"],
+        development_minimums=report["development_minimums"],
+    )
+    if manifest.manifest_id != expected:
+        raise ValueError(
+            "Split manifest fingerprint differs from the exported records or policy"
+        )
+
+
+def load_prepared(output_dir: Path, *, strict: bool = False) -> PreparedData:
+    """Restore DATA-05 output. Strict mode also verifies its content fingerprint."""
     manifest_data = json.loads((output_dir / "split_manifest.json").read_text("utf-8"))
     manifest = _manifest_from_json(manifest_data)
     report = json.loads((output_dir / "preprocessing_report.json").read_text("utf-8"))
@@ -267,34 +458,8 @@ def load_prepared(output_dir: Path) -> PreparedData:
     if report["manifest_id"] != manifest.manifest_id or report["source_revision"] != manifest.source_revision:
         raise ValueError("Preparation report disagrees with the manifest")
     splits = SplitResult(held_out, development, retrieval, unused, manifest, report["seed"])
+    if strict:
+        _verify_export(manifest_data, splits, report)
     return PreparedData(splits, source_map, report)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="DATA-05 AITA preprocessing")
-    parser.add_argument("--output-dir", type=Path, default=Path("artifacts/data"))
-    parser.add_argument("--revision", default=HF_REVISION)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--golden-size", type=int, default=800)
-    parser.add_argument("--development-size", type=int, default=500)
-    args = parser.parse_args()
-
-    # NOTE: a HF Dataset yields mapping rows, so it can be passed directly
-    # to iter_normalized_cases() through prepare().
-    train = load_aita_dataset(revision=args.revision, splits=("train",))
-    test = load_aita_dataset(revision=args.revision, splits=("test",))
-    prepared = prepare(
-        train,
-        test,
-        source_revision=args.revision,
-        seed=args.seed,
-        golden_size=args.golden_size,
-        development_size=args.development_size,
-    )
-    export_prepared(prepared, args.output_dir)
-    print(json.dumps(prepared.report, indent=2))
-    print(f"\nPrivate outputs saved to: {args.output_dir}")
-
-
-if __name__ == "__main__":
-    main()

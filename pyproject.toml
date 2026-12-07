@@ -33,6 +33,16 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.5",
 ]
+index = [
+    "chromadb>=1.5.9,<2",
+]
+llm = [
+    "torch>=2.2",
+    "transformers>=5.24.1",
+]
+rag = [
+    "sentence-transformers>=6.3.0",
+]
 ui = [
     "streamlit>=1.67.0",
 ]
