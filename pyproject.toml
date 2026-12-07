@@ -31,6 +31,10 @@ dev = [
 index = [
     "chromadb>=1.5.9,<2",
 ]
+llm = [
+    "torch>=2.2",
+    "transformers>=5.24.1",
+]
 rag = [
     "sentence-transformers>=6.3.0",
 ]

@@ -96,5 +96,19 @@ agent:
 llm:
   initial_default_model: Qwen/Qwen3-4B-Instruct-2507
   end_to_end_latency_target_seconds: 30
+  # LLM-01 direct baseline: the story only, no retrieval, classifier or tools.
+  direct_baseline:
+    model: Qwen/Qwen3-4B-Instruct-2507
+    # Pinned model commit (last modified 2025-09-17).
+    revision: cdbee75f17c01a7cc42f958dc650907174af0554
+    prompt_version: direct-baseline-v1
+    dtype: float16  # T4 GPUs have no fast bfloat16
+    quantization: none
+    # Greedy decoding for reproducibility (the model card suggests sampling at 0.7).
+    max_new_tokens: 512
+    do_sample: false
+    seed: 42
+    max_retries: 1  # bounded retry for malformed JSON (ARCH-02, Section 3)
+    sample_per_label: 20  # development posts per NTA/YTA/ESH/NAH/DISPUTED
 
 # Freeze model revisions and tuned thresholds before the Golden evaluation.
