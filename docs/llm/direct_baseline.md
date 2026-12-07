@@ -73,18 +73,34 @@ reference opinion, not ground truth. DISPUTED posts have no reference verdict an
 
 | Measurement | Result |
 | --- | --- |
-| Run date / hardware | _to fill after the Colab run_ |
-| Data manifest | _to fill_ |
-| Stories / valid responses (rate) | _to fill_ |
-| Failures by reason | _to fill_ |
-| Agreement with consensus (eligible) | _to fill_ |
-| Agreement per reference label (NTA / YTA / ESH / NAH) | _to fill_ |
-| Predictions on DISPUTED posts | _to fill_ |
-| Median / p95 latency per story | _to fill_ |
+| Run date / hardware | 2026-12-06, Google Colab, Tesla T4 (Python 3.13.16, torch 2.14.1+cu130, transformers 5.26.0) |
+| Data manifest | `data-combined-v2`, `5506faef3debe7fa2d49f26b31b3e886c396727118a8bb2bce124f3de89c1c8e` |
+| Stories / valid responses (rate) | 100 / 100 (100%), no retries |
+| Failures by reason | none |
+| Predicted verdicts (all 100) | YTA 69, NTA 24, ESH 6, NAH 1 |
+| Agreement with consensus (eligible) | 18 / 80 (22.5%; chance level for four classes is 25%) |
+| Agreement per reference label (NTA / YTA / ESH / NAH) | 4/20, 13/20, 1/20, 0/20 |
+| Predictions on DISPUTED posts (20) | YTA 14, NTA 4, ESH 1, NAH 1 |
+| Median / p95 latency per story | 7.66 s / 9.78 s |
+
+**Observations:**
+
+- Every answer was valid JSON with an allowed verdict, so the output contract and parsing work with this model.
+- The model is strongly biased towards YTA (69 of 100 answers, 14 of 20 DISPUTED posts) and agrees with the
+  community only at chance level. It rarely uses ESH or NAH.
+- This is a real judgment, not a parsing or label problem: in the NTA-reference posts answered with YTA, the
+  explanations consistently criticize the narrator's own actions, so the verdict matches the model's reasoning.
+  The direct model is harsher on the narrator than the community, the opposite of the expected sycophancy risk.
+- Latency is well below the ~30 s target, as expected for a single generative call.
+- These are results of one greedy run on a balanced development sample, not an evaluation of model quality.
 
 Example answers (post ID, reference, predicted verdict, a short excerpt of the model's explanation; no story text):
 
-_to fill_
+| Post | Reference | Predicted | Explanation excerpt |
+| --- | --- | --- | --- |
+| `di0bc1` | NTA | NTA | "...the responsibility lies with the parents to manage their own financial situation rather than impose on their adult child." |
+| `b9tn2j` | NTA | YTA | "...an unreasonable and aggressive response to boundary issues... disproportionate to the original concerns." |
+| `gmnxde` | NTA | YTA | "Even if intended as a joke, it crossed a line in terms of respect and professionalism..." |
 
 ## Limitations
 
