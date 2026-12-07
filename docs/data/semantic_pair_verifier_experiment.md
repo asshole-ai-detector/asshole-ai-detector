@@ -327,3 +327,13 @@ These settings are frozen for the next validation run, not approved for producti
 **Conclusion:** The experimental configuration is promising, achieving 100% recall and 98% precision on the corrected development sample. Nevertheless, it retains one false positive and requires independent validation using unseen pairs, followed by full-corpus candidate-generation and efficiency testing, before production integration.
 
 All raw stories, reviewer annotations, and individual pair reports remain in private storage.
+
+### Final Experimental Decision
+
+The Qwen3-based two-stage semantic duplicate verifier achieved 100% recall and 98% precision on the revised 90-pair development sample, using a cosine candidate threshold of 0.55 and average bidirectional reranker scoring with a threshold of 0.50.
+
+The experiment improved duplicate recall compared with the original cosine-only baseline (87.8%), although one false positive remained.
+
+The experiment is considered a successful preliminary investigation demonstrating the potential of pairwise verification. However, the limited sample size, use of artificial edited copies, and absence of independent validation prevent claims of production readiness.
+
+The configuration and results are retained for future evaluation. Production deduplication behavior remains unchanged pending further validation.
