@@ -127,6 +127,36 @@ Rebuild or validate RAG-02 and CLF-01 overlap artifacts against the final partit
 interfaces and implementations are unchanged by this handoff. Keep all inventories and audits under
 private, Git-ignored `artifacts/`; use a new Golden output directory for each run.
 
+## Evaluation-safe RAG-02 index (historical development exclusions)
+
+The final semantic Golden-selection audit protects **both** final Golden selection
+and final RAG indexing. A preliminary DATA-05 split may place a historical
+threshold-tuning development case into `rag_candidates.jsonl` on a later run.
+A completed semantic scan alone does **not** prevent this cross-run movement.
+
+Use the audited RAG-02 build path **after** producing
+`semantic_selection_audit.json` with `select_semantic_golden.py`:
+
+```bash
+uv sync --group index --group rag
+uv run python scripts/build_index.py \
+  --prepared-dir artifacts/data-semantic \
+  --semantic-audit artifacts/golden-semantic/semantic_selection_audit.json
+```
+
+This path strictly verifies the DATA-05 export and the semantic audit,
+excludes historical development IDs (including surviving semantic-group
+representatives) **before** RAG sampling, and includes the `audit_id` in the
+immutable index identity. Reopen the index using the **same audit** through
+`open_index(..., semantic_audit=Path(...))`; a different or missing audit cannot
+open that guarded generation. Rebuild and revalidate CLF-01 Scruples overlap
+artifacts against the final protected partitions as a separate task.
+
+The CLI without `--semantic-audit` works only for **preliminary exports** whose
+semantic scan is `not_run`. Completed semantic exports fail closed without an
+audit, rather than silently publishing an unsafe index. The audit is a checksum and must be
+paired with the separately required human-reviewed real-data threshold report.
+
 ## Validation results
 
 | Item | Value |
