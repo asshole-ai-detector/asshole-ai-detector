@@ -287,7 +287,7 @@ stores and counts them. Keep all files below in `artifacts/annotations/`
 | 4. Annotate privately | Each reviewer | edit their own file only | filled reviewer file |
 | 5. Lock originals before comparing | Coordinator | `lock_submissions(files, lock_path)` | lock file with SHA-256 hashes |
 | 6. Agreement before discussion | Coordinator | `load_locked_submissions`, `pair_submissions`, `compute_agreement` | percentage agreement, Cohen's kappa, disagreement list |
-| 7. Resolve and finalize | Adjudicator | `build_golden_record` + `validate_completed_annotation` (with `Adjudication` if the category changed) | final `GoldenAnnotation` records |
+| 7. Resolve and finalize | Adjudicator | `build_golden_record_for_assignment` (case ID taken from the private map) + `validate_completed_annotation` (with `Adjudication` if the category changed) | final `GoldenAnnotation` records |
 | 8. Report | Coordinator | `build_progress_report` | batch and category progress |
 
 Rules enforced in code:
@@ -299,8 +299,13 @@ Rules enforced in code:
   reviewers, unknown assignments or other batches are refused.
 - A locked file that changes afterwards is refused, so the original answers stay
   available for agreement analysis.
-- Kappa uses the original verdicts, with UNDETERMINED as its own label, and is
-  reported as undefined (with a note) when both reviewers used one identical label.
+- Kappa uses the original verdicts, with UNDETERMINED as its own label. Cohen's
+  kappa assumes the same two raters, so it is computed per reviewer pair
+  (answers aligned by reviewer name, so order inside a pair does not matter).
+  The batch-level kappa is reported only when one reviewer pair did the whole
+  batch; otherwise see the per-pair values. Percentage agreement is always
+  reported for the whole batch. Kappa is undefined (with a note) when both
+  reviewers used one identical label.
 - Final records take `annotator_verdicts` from the locked submissions and the
   narrative and community votes (including INFO) from the pinned source.
 - Each case counts once, under one final category, so missing-context cases are

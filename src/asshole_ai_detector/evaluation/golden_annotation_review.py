@@ -12,7 +12,8 @@ Workflow for one batch (see docs/evaluation/golden_dataset.md, "Annotation batch
    so the original independent answers stay available for agreement analysis.
 4. ``compute_agreement`` gives percentage agreement and Cohen's kappa on the
    original verdicts, before any disagreement is resolved.
-5. After adjudication, ``build_golden_record`` assembles the final record. The two
+5. After adjudication, ``build_golden_record_for_assignment`` assembles the final
+   record, taking the case ID from the private assignment map. The two
    annotator verdicts always come from the locked submissions, never from the
    final decision. Accept it with ``validate_completed_annotation``.
 6. ``build_progress_report`` summarizes completed cases, category counts and
@@ -255,8 +256,25 @@ class Disagreement:
 
 
 @dataclass(frozen=True)
+class PairKappa:
+    """Cohen's kappa for one fixed pair of reviewers (their shared cases only)."""
+
+    reviewers: tuple[str, str]
+    n_cases: int
+    percent_agreement: float
+    cohens_kappa: float | None
+    kappa_note: str | None
+
+
+@dataclass(frozen=True)
 class AgreementReport:
-    """Agreement on the original, unresolved answers."""
+    """Agreement on the original, unresolved answers.
+
+    Cohen's kappa assumes the same two raters on every case, so it is computed
+    per reviewer pair, aligned by reviewer identity. The batch-level kappa is
+    only reported when the whole batch has a single reviewer pair; percentage
+    agreement is reported for the whole batch either way.
+    """
 
     n_pairs: int
     percent_agreement: float | None
@@ -264,6 +282,7 @@ class AgreementReport:
     kappa_note: str | None
     field_agreement: dict[str, float]
     disagreements: tuple[Disagreement, ...]
+    pair_kappas: tuple[PairKappa, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -271,6 +290,16 @@ class AgreementReport:
             "verdict_percent_agreement": self.percent_agreement,
             "verdict_cohens_kappa": self.cohens_kappa,
             "kappa_note": self.kappa_note,
+            "verdict_kappa_by_reviewer_pair": [
+                {
+                    "reviewers": list(pair.reviewers),
+                    "n_cases": pair.n_cases,
+                    "percent_agreement": pair.percent_agreement,
+                    "cohens_kappa": pair.cohens_kappa,
+                    "kappa_note": pair.kappa_note,
+                }
+                for pair in self.pair_kappas
+            ],
             "field_agreement": self.field_agreement,
             "disagreements": [
                 {"assignment_id": d.assignment_id, "fields": list(d.fields)}
@@ -303,13 +332,45 @@ def compute_agreement(
 ) -> AgreementReport:
     """Percentage agreement and Cohen's kappa on verdicts, plus field-level agreement.
 
-    Verdicts include UNDETERMINED as its own label.
+    Verdicts include UNDETERMINED as its own label. Kappa is computed per
+    reviewer pair with both reviewers' answers aligned by name, so the order of
+    reviewers inside a pair never changes it.
     """
     ordered = sorted(pairs.items())
-    first = [a.verdict for _, (a, _) in ordered]
-    second = [b.verdict for _, (_, b) in ordered]
-    kappa, note = cohens_kappa(first, second)
     n = len(ordered)
+
+    by_reviewers: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for _, (a, b) in ordered:
+        if a.reviewer == b.reviewer:
+            raise ValueError("A pair needs two different reviewers")
+        first, second = sorted((a, b), key=lambda s: s.reviewer)
+        by_reviewers.setdefault((first.reviewer, second.reviewer), []).append(
+            (first.verdict, second.verdict)
+        )
+    pair_kappas = []
+    for reviewers, verdicts in sorted(by_reviewers.items()):
+        kappa_value, kappa_reason = cohens_kappa(
+            [v for v, _ in verdicts], [v for _, v in verdicts]
+        )
+        pair_kappas.append(
+            PairKappa(
+                reviewers=reviewers,
+                n_cases=len(verdicts),
+                percent_agreement=sum(x == y for x, y in verdicts) / len(verdicts),
+                cohens_kappa=kappa_value,
+                kappa_note=kappa_reason,
+            )
+        )
+    if not pair_kappas:
+        kappa, note = None, "no complete pairs"
+    elif len(pair_kappas) == 1:
+        kappa, note = pair_kappas[0].cohens_kappa, pair_kappas[0].kappa_note
+    else:
+        kappa = None
+        note = (
+            "undefined for the batch: different reviewer pairs; "
+            "see verdict_kappa_by_reviewer_pair"
+        )
 
     disagreements = []
     field_matches: Counter[str] = Counter()
@@ -332,6 +393,7 @@ def compute_agreement(
         if n
         else {},
         disagreements=tuple(disagreements),
+        pair_kappas=tuple(pair_kappas),
     )
 
 
@@ -393,6 +455,33 @@ def build_golden_record(
     # Early structural check; acceptance still uses validate_completed_annotation.
     GoldenAnnotation.model_validate(record)
     return record
+
+
+def build_golden_record_for_assignment(
+    assignment_id: str,
+    assignment_to_case: dict[str, str],
+    pair: tuple[ReviewerSubmission, ReviewerSubmission],
+    decision: FinalDecision,
+    source: AnnotationSource,
+    *,
+    expected_revision: str,
+) -> dict[str, Any]:
+    """Like ``build_golden_record``, but the case ID comes from the private map.
+
+    This ties the reviewers' assignment to its case, so answers can never be
+    combined with the wrong case by hand.
+    """
+    if any(submission.assignment_id != assignment_id for submission in pair):
+        raise ValueError("The pair does not belong to this assignment")
+    if assignment_id not in assignment_to_case:
+        raise ValueError(f"Unknown assignment: {assignment_id}")
+    return build_golden_record(
+        assignment_to_case[assignment_id],
+        pair,
+        decision,
+        source,
+        expected_revision=expected_revision,
+    )
 
 
 def final_category(annotation: GoldenAnnotation) -> GoldenCategory:

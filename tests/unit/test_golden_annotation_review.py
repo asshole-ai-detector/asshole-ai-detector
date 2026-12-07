@@ -16,6 +16,7 @@ from asshole_ai_detector.evaluation.golden_annotation_review import (
     ReviewerFile,
     ReviewerSubmission,
     build_golden_record,
+    build_golden_record_for_assignment,
     build_progress_report,
     cohens_kappa,
     compute_agreement,
@@ -253,6 +254,64 @@ def test_agreement_counts_undetermined_and_lists_disagreements():
     ]
 
 
+def mixed_pairs(swap_last=False):
+    """Diana's example: Ana/Sara, Ana/Sara and Sara/Dan."""
+    last = (submission("a3", "sara", verdict="YTA"), submission("a3", "dan"))
+    return {
+        "a1": (submission("a1", "ana"), submission("a1", "sara")),
+        "a2": (
+            submission("a2", "ana", verdict="ESH"),
+            submission("a2", "sara", verdict="YTA"),
+        ),
+        "a3": last[::-1] if swap_last else last,
+    }
+
+
+def test_kappa_is_per_reviewer_pair_for_mixed_batches():
+    report = compute_agreement(mixed_pairs())
+
+    assert report.cohens_kappa is None
+    assert "different reviewer pairs" in report.kappa_note
+    assert report.percent_agreement == pytest.approx(1 / 3)
+    by_pair = {p.reviewers: p for p in report.pair_kappas}
+    assert set(by_pair) == {("ana", "sara"), ("dan", "sara")}
+    assert by_pair[("ana", "sara")].n_cases == 2
+    assert by_pair[("ana", "sara")].percent_agreement == 0.5
+    assert by_pair[("ana", "sara")].cohens_kappa == pytest.approx(
+        cohens_kappa(["NTA", "ESH"], ["NTA", "YTA"])[0]
+    )
+    assert (
+        by_pair[("dan", "sara")].n_cases,
+        by_pair[("dan", "sara")].cohens_kappa,
+    ) == (1, 0)
+
+
+def test_reviewer_order_inside_a_pair_does_not_change_agreement():
+    assert (
+        compute_agreement(mixed_pairs()).to_dict()
+        == compute_agreement(mixed_pairs(swap_last=True)).to_dict()
+    )
+    pairs = {"a1": (submission("a1", "ana"), submission("a1", "sara", verdict="YTA"))}
+    swapped = {"a1": pairs["a1"][::-1]}
+    assert compute_agreement(pairs).to_dict() == compute_agreement(swapped).to_dict()
+
+
+def test_single_reviewer_pair_reports_batch_kappa():
+    pairs = {
+        "a1": (submission("a1", "ana"), submission("a1", "sara")),
+        "a2": (
+            submission("a2", "ana", verdict="YTA"),
+            submission("a2", "sara", verdict="YTA"),
+        ),
+    }
+    report = compute_agreement(pairs)
+    assert report.cohens_kappa == 1.0
+    assert report.to_dict()["verdict_kappa_by_reviewer_pair"][0]["reviewers"] == [
+        "ana",
+        "sara",
+    ]
+
+
 # Final records ----------------------------------------------------------------------
 
 
@@ -292,6 +351,34 @@ def test_final_record_rejects_wrong_source_or_pair():
         build_golden_record(
             "abc123",
             (submission("a1", "ana"), submission("a2", "sara")),
+            decision(),
+            make_source(),
+            expected_revision=REVISION,
+        )
+
+
+def test_record_for_assignment_takes_the_case_from_the_map():
+    pair = (submission("a1", "ana"), submission("a1", "sara"))
+    mapping = {"a1": "abc123", "a2": "other"}
+    record = build_golden_record_for_assignment(
+        "a1", mapping, pair, decision(), make_source(), expected_revision=REVISION
+    )
+    assert record["case_id"] == "abc123"
+
+    with pytest.raises(ValueError, match="does not belong"):
+        build_golden_record_for_assignment(
+            "a2", mapping, pair, decision(), make_source(), expected_revision=REVISION
+        )
+    with pytest.raises(ValueError, match="Unknown assignment"):
+        build_golden_record_for_assignment(
+            "a1", {}, pair, decision(), make_source(), expected_revision=REVISION
+        )
+    # A map pointing at the wrong case is caught by the source check.
+    with pytest.raises(ValueError, match="Source"):
+        build_golden_record_for_assignment(
+            "a1",
+            {"a1": "other"},
+            pair,
             decision(),
             make_source(),
             expected_revision=REVISION,
