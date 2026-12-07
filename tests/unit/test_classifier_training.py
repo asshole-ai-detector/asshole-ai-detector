@@ -17,6 +17,7 @@ from asshole_ai_detector.classifier.training import (
     collate_batch,
     create_model,
     evaluate_one_epoch,
+    inverse_sqrt_sample_weights,
     load_checkpoint,
     macro_f1,
     run_training,
@@ -332,3 +333,29 @@ def test_run_training_records_history_and_best(
     ).exists()
 
     model.save_pretrained.assert_called_once()
+
+def test_inverse_sqrt_sampling_favors_minority():
+    records = [
+        {"text": "A", "label": "NTA"},
+        {"text": "B", "label": "NTA"},
+        {"text": "C", "label": "NTA"},
+        {"text": "D", "label": "NTA"},
+        {"text": "E", "label": "INFO"},
+    ]
+
+    weights = inverse_sqrt_sample_weights(records)
+
+    assert weights == pytest.approx([
+        0.5, 0.5, 0.5, 0.5, 1.0
+    ])
+    assert weights[-1] > weights[0]
+
+
+def test_inverse_sqrt_sampling_rejects_bad_data():
+    with pytest.raises(ValueError, match="empty"):
+        inverse_sqrt_sample_weights([])
+
+    with pytest.raises(ValueError, match="Invalid"):
+        inverse_sqrt_sample_weights([
+            {"text": "Story", "label": "INVALID"}
+        ])

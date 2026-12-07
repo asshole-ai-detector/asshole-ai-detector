@@ -6,6 +6,7 @@ This module does not perform raw Scruples label conversion or calibration.
 """
 
 import json
+from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,24 @@ class TrainingConfig:
                 "Learning rate, batch size, and epochs must be positive"
             )
 
+def inverse_sqrt_sample_weights(
+    records: list[dict[str, str]],
+) -> list[float]:
+    """Compute sampling weights that favor minority classes."""
+    if not records:
+        raise ValueError("Training records cannot be empty")
+
+    labels = [record.get("label") for record in records]
+
+    if any(label not in LABEL2ID for label in labels):
+        raise ValueError("Invalid training label")
+
+    counts = Counter(labels)
+
+    return [
+        1.0 / (counts[label] ** 0.5)
+        for label in labels
+    ]
 
 def create_model(config: TrainingConfig) -> Any:
     """Initialize an uncalibrated five-class classifier."""

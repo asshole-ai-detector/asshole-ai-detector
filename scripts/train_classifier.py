@@ -16,6 +16,7 @@ from asshole_ai_detector.classifier.training import (
     TrainingConfig,
     collate_batch,
     create_model,
+    inverse_sqrt_sample_weights,
     run_training,
 )
 
@@ -134,12 +135,18 @@ def main() -> None:
         type=Path,
         default=None,
     )
+    parser.add_argument(
+        "--sampling",
+        choices=("natural", "inverse-sqrt"),
+        default="natural",
+        help="Training sampling strategy",
+    )
 
     args = parser.parse_args()
 
     import torch
     import transformers
-    from torch.utils.data import DataLoader
+    from torch.utils.data import DataLoader, WeightedRandomSampler
     from transformers import AutoTokenizer
 
     config = TrainingConfig(
@@ -197,10 +204,23 @@ def main() -> None:
         config=config,
     )
 
+    sampler = None
+
+    if args.sampling == "inverse-sqrt":
+        weights = inverse_sqrt_sample_weights(train_records)
+
+        sampler = WeightedRandomSampler(
+            weights=weights,
+            num_samples=len(train_records),
+            replacement=True,
+            generator=torch.Generator().manual_seed(config.seed),
+        )
+
     train_loader = DataLoader(
         train_records,
         batch_size=config.batch_size,
-        shuffle=True,
+        shuffle=sampler is None,
+        sampler=sampler,
         collate_fn=collator,
     )
 
@@ -255,6 +275,7 @@ def main() -> None:
             "_commit_hash",
             None,
         ),
+        "sampling_strategy": args.sampling,
     }
 
     history = run_training(
