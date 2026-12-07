@@ -9,8 +9,7 @@ The Qwen reranker is a **relevance model**, not a trained incident-identity
 classifier. We give it a task-specific instruction: determine whether the two
 stories describe the same specific incident, not merely a similar situation.
 Its output is an experimental score, **not a calibrated probability of being a
-duplicate**. The scorer tests both text orders and takes the smaller score for
-a conservative trial.
+duplicate**. The verifier evaluates both story orders and supports minimum, arithmetic mean, and maximum score aggregation. Arithmetic mean is the current experimental preference, selected after comparing these methods on the development sample. The scores are not calibrated duplicate probabilities.
 
 ## Files and requirements
 
@@ -243,7 +242,7 @@ The original RAG-04 baseline and all annotation revisions remain documented for 
 
 1. Obtain a second, independent human review of the two corrected labels and the remaining false-positive pair.
 2. Preserve the final adjudicated labels, original reviewer decisions, and private annotation audit trail.
-3. Implement average-score aggregation as a configurable experiment option, retaining minimum aggregation for comparison.
+3. Validate the frozen average-aggregation configuration on a fresh, independently annotated development sample, measuring performance separately for natural duplicates, edited copies, and difficult non-duplicates.
 4. Generate a fresh development validation sample containing genuine paraphrases, difficult thematic non-duplicates, and candidate pairs near or below the proposed cosine cutoff.
 5. Freeze the experimental configuration before evaluating the new sample. Do not tune and report final performance on the same examples.
 6. Measure duplicate precision, recall, false-positive rate, latency, and GPU memory usage.
@@ -259,3 +258,72 @@ The original human annotations, revised annotations, baseline report, and pair-v
 Raw AITA narratives, labeled review CSV files, and private pairwise reports are not committed to the repository.
 
 Only experimental methodology, model configuration, aggregate metrics, and non-sensitive findings are included in GitHub documentation.
+
+## 12. Final Annotation Review and Experimental Decision
+
+### Final manual review
+
+Following the initial experiment, three nearest-neighbor pairs were manually re-examined because they were associated with classification errors.
+
+The reviewer concluded that all three pairs describe different underlying incidents and should be labeled `not_duplicate`.
+
+Two pairs had previously been incorrectly labeled as duplicates and were corrected. The third pair was already labeled as a non-duplicate and required no label change.
+
+The corrected review therefore contains 49 duplicate pairs and 41 non-duplicate pairs, with 90 pairs in total.
+
+The final review did not modify any story content, embedding similarity, or reranker score. The evaluation was recomputed using the existing saved predictions and corrected labels.
+
+The final experimental report is `pair-verifier-average-final.json`, stored privately.
+
+These corrections represent the reviewer's finalized judgments. Independent confirmation by another annotator has not yet been performed.
+
+### Final quantitative results
+
+Using the original cosine threshold of 0.95 and the experimental two-stage configuration (cosine candidate floor 0.55, arithmetic mean reranker aggregation, score threshold 0.50):
+
+| Method | TP | FP | FN | TN | Recall | Precision |
+|---|---:|---:|---:|---:|---:|---:|
+| Cosine-only | 43 | 0 | 6 | 41 | 87.8% | 100.0% |
+| Two-stage, average | 49 | 1 | 0 | 40 | 100.0% | 98.0% |
+
+The revised results show that average-based pairwise verification recovered six additional duplicate pairs relative to the original cosine-only method. However, the verifier incorrectly marked one distinct incident as a duplicate.
+
+The remaining false positive is a model classification error under the finalized human annotations, not an outstanding label correction.
+
+### Candidate-generation observations
+
+The cosine candidate floor of 0.55 retained 85 of the 90 reviewed pairs, including all 49 human-labeled duplicates.
+
+On this sample, the reranker-only and two-stage approaches produced identical classification metrics. Thus, the candidate gate provided no observed accuracy improvement, although it may provide computational savings on a larger corpus.
+
+The experimental implementation scored all reviewed pairs before simulating the candidate gate. Actual end-to-end computational savings were not measured.
+
+The small reviewed sample is enriched with similar pairs and cannot establish the candidate-selection rate or duplicate-discovery recall for the complete dataset.
+
+### Interpretation and limitations
+
+The results demonstrate promising performance on the existing development sample, but they do not establish production readiness.
+
+The 90-pair sample includes 45 artificial edited-copy pairs. Only four of the final 49 duplicate labels correspond to nearest-neighbor comparisons rather than edited copies. Consequently, the observed 100% recall is heavily influenced by relatively easy positive examples.
+
+Additionally, the reviewed sample influenced aggregation selection and annotation correction. The reported results must therefore be considered exploratory rather than independently validated.
+
+The remaining false positive is particularly important because incorrectly removing distinct stories can cause irreversible information loss and affect downstream dataset splits and evaluations.
+
+### Experimental decision
+
+Retain the following configuration as the candidate for fresh validation:
+
+- Embedding model: Qwen3-Embedding-0.6B
+- Reranker: Qwen3-Reranker-0.6B
+- Reranker revision: `e61197ed45024b0ed8a2d74b80b4d909f1255473`
+- Candidate cosine floor: 0.55
+- Pair scoring: both story directions
+- Score aggregation: arithmetic mean
+- Duplicate decision threshold: 0.50
+
+These settings are frozen for the next validation run, not approved for production deployment.
+
+**Conclusion:** The experimental configuration is promising, achieving 100% recall and 98% precision on the corrected development sample. Nevertheless, it retains one false positive and requires independent validation using unseen pairs, followed by full-corpus candidate-generation and efficiency testing, before production integration.
+
+All raw stories, reviewer annotations, and individual pair reports remain in private storage.
