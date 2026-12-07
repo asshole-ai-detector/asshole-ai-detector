@@ -9,6 +9,89 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 LABELS = {"duplicate", "not_duplicate"}
+AGGREGATIONS = ("min", "average", "max")
+
+
+def aggregate_verifier_score(
+    forward: float, reverse: float, *, method: str = "average"
+) -> float:
+    """Reduce asymmetric reranker scores without assuming they are probabilities."""
+    if method not in AGGREGATIONS:
+        raise ValueError(f"Unknown aggregation: {method}")
+    if any(not math.isfinite(score) or not 0 <= score <= 1 for score in (forward, reverse)):
+        raise ValueError("Reranker scores must be finite values in [0, 1]")
+    if method == "min":
+        return min(forward, reverse)
+    if method == "max":
+        return max(forward, reverse)
+    return (forward + reverse) / 2
+
+
+def aggregate_pairs(
+    rows: Sequence[Mapping[str, Any]], *, method: str = "average"
+) -> list[dict[str, Any]]:
+    """Copy score-only rows with the requested aggregator. Do not mutate input."""
+    result = []
+    seen: set[str] = set()
+    for row in rows:
+        pair_id = row["pair_id"]
+        if pair_id in seen:
+            raise ValueError(f"Repeated pair ID: {pair_id}")
+        seen.add(pair_id)
+        result.append(
+            {
+                "pair_id": pair_id,
+                "kind": row["kind"],
+                "label": row["label"],
+                "embedding_similarity": float(row["embedding_similarity"]),
+                "verifier_forward": float(row["verifier_forward"]),
+                "verifier_reverse": float(row["verifier_reverse"]),
+                "verifier_score": aggregate_verifier_score(
+                    float(row["verifier_forward"]),
+                    float(row["verifier_reverse"]),
+                    method=method,
+                ),
+            }
+        )
+        if result[-1]["label"] not in LABELS:
+            raise ValueError(f"Invalid label for {pair_id}")
+        if not math.isfinite(result[-1]["embedding_similarity"]) or not -1 <= result[-1]["embedding_similarity"] <= 1:
+            raise ValueError(f"Invalid cosine similarity for {pair_id}")
+    if not result:
+        raise ValueError("Cannot evaluate an empty pair list")
+    return result
+
+
+def relabel_pairs_from_review(
+    pairs: Sequence[Mapping[str, Any]], review: Mapping[str, Any]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Apply corrected private human labels to scored pairs by exact pair ID.
+
+    This is an annotation revision, never new model inference. The caller must
+    preserve the original report and record that labels changed after analysis.
+    """
+    candidates = review.get("candidates")
+    if not isinstance(candidates, list):
+        raise TypeError("Expected review JSON with a candidates list")
+    by_id = {c["pair_id"]: c for c in candidates}
+    ids = {p["pair_id"] for p in pairs}
+    if len(by_id) != len(candidates) or len(ids) != len(pairs) or ids != set(by_id):
+        raise ValueError("Review pair IDs must exactly match saved scores")
+    updated = []
+    changed = []
+    for pair in pairs:
+        candidate = by_id[pair["pair_id"]]
+        if candidate["kind"] != pair["kind"]:
+            raise ValueError(f"Pair kind mismatch: {pair['pair_id']}")
+        label = candidate["label"]
+        if label not in LABELS:
+            raise ValueError(f"Invalid human label: {pair['pair_id']}")
+        revised = dict(pair)
+        if revised["label"] != label:
+            changed.append(pair["pair_id"])
+        revised["label"] = label
+        updated.append(revised)
+    return updated, changed
 
 
 def check_review_and_baseline(
