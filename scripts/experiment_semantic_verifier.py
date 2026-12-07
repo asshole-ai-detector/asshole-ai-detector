@@ -79,7 +79,7 @@ def offline_rescore(args: argparse.Namespace) -> dict[str, Any]:
     """Use cached model scores; optionally apply a revised PRIVATE review."""
     previous = read_json(args.rescore_from)
     if not isinstance(previous.get("pairs"), list):
-        raise ValueError("Saved trial must contain a pairs list")
+        raise TypeError("Saved trial must contain a pairs list")
     if "cosine_threshold" not in previous or "embedding_floor" not in previous:
         raise ValueError("Saved trial lacks its original thresholds")
     changed_ids: list[str] = []
