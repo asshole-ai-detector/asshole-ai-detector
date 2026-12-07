@@ -9,6 +9,7 @@ from collections import Counter
 from functools import partial
 from pathlib import Path
 
+from asshole_ai_detector.classifier.data import load_classifier_records
 from asshole_ai_detector.classifier.training import (
     LABEL2ID,
     LABELS,
@@ -110,12 +111,12 @@ def main() -> None:
     parser.add_argument(
         "--train-jsonl",
         type=Path,
-        required=True,
+        required=False,
     )
     parser.add_argument(
         "--val-jsonl",
         type=Path,
-        required=True,
+        required=False,
     )
     parser.add_argument(
         "--output-dir",
@@ -127,6 +128,12 @@ def main() -> None:
     parser.add_argument("--learning-rate", type=float, default=2e-5)
     parser.add_argument("--max-length", type=int, default=512)
     parser.add_argument("--seed", type=int, default=42)
+
+    parser.add_argument(
+        "--prepared-data-dir",
+        type=Path,
+        default=None,
+    )
 
     args = parser.parse_args()
 
@@ -143,8 +150,31 @@ def main() -> None:
         seed=args.seed,
     )
 
-    train_records = load_jsonl(args.train_jsonl)
-    val_records = load_jsonl(args.val_jsonl)
+    if args.prepared_data_dir is not None:
+        if args.train_jsonl or args.val_jsonl:
+            parser.error("Choose either prepared-data-dir or JSONL paths")
+
+        train_path = args.prepared_data_dir / "classifier_train.jsonl"
+        val_path = args.prepared_data_dir / "classifier_validation.jsonl"
+
+        train_records = [
+            {"text": row.text, "label": row.label}
+            for row in load_classifier_records(args.prepared_data_dir, "train")
+        ]
+
+        val_records = [
+            {"text": row.text, "label": row.label}
+            for row in load_classifier_records(args.prepared_data_dir, "validation")
+        ]
+    else:
+        if args.train_jsonl is None or args.val_jsonl is None:
+            parser.error("Provide both train-jsonl and val-jsonl")
+
+        train_path = args.train_jsonl
+        val_path = args.val_jsonl
+
+        train_records = load_jsonl(train_path)
+        val_records = load_jsonl(val_path)
 
     check_no_exact_overlap(train_records, val_records)
 
@@ -208,8 +238,8 @@ def main() -> None:
         print(f"{name} distribution: {distribution}")
 
     run_info = {
-        "train_sha256": sha256_file(args.train_jsonl),
-        "val_sha256": sha256_file(args.val_jsonl),
+        "train_sha256": sha256_file(train_path),
+        "val_sha256": sha256_file(val_path),
         "train_count": len(train_records),
         "val_count": len(val_records),
         "torch_version": str(torch.__version__),
