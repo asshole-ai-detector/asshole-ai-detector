@@ -2,14 +2,14 @@
 
 Fresh GPU inference:
   uv run python scripts/experiment_semantic_verifier.py \\
-    --review artifacts/colab-semantic-review.json \\
-    --baseline artifacts/colab-data-exact/semantic_threshold_validation.json \\
+    --review artifacts/semantic_review.json \\
+    --baseline artifacts/data-exact/semantic_threshold_validation.json \\
     --output artifacts/pair-verifier-average.json --aggregation average
 
 Offline rescore of saved forward/reverse outputs (NO GPU/model download):
   uv run python scripts/experiment_semantic_verifier.py \\
     --rescore-from artifacts/pair-verifier-trial.json \\
-    --labels-from-review artifacts/colab-semantic-review-revised.json \\
+    --labels-from-review artifacts/semantic_review_revised.json \\
     --output artifacts/pair-verifier-average-revised.json --aggregation average
 
 For research comparison, GPU mode deliberately scores ALL reviewed pairs; the
@@ -20,6 +20,7 @@ pipeline must shortlist candidates BEFORE invoking the expensive reranker.
 import argparse
 import hashlib
 import json
+import math
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -80,7 +81,11 @@ def offline_rescore(args: argparse.Namespace) -> dict[str, Any]:
     previous = read_json(args.rescore_from)
     if not isinstance(previous.get("pairs"), list):
         raise TypeError("Saved trial must contain a pairs list")
-    if "cosine_threshold" not in previous or "embedding_floor" not in previous:
+    if (
+        "cosine_threshold" not in previous
+        or "embedding_floor" not in previous
+        or (args.verifier_threshold is None and "reranker_threshold" not in previous)
+    ):
         raise ValueError("Saved trial lacks its original thresholds")
     changed_ids: list[str] = []
     pairs = previous["pairs"]
@@ -127,6 +132,14 @@ def inference(args: argparse.Namespace) -> dict[str, Any] | None:
     review = read_json(args.review)
     baseline = read_json(args.baseline)
     rows = check_review_and_baseline(review, baseline)
+    if "threshold" not in baseline:
+        raise ValueError("Baseline report must include a numeric threshold in [0, 1]")
+    raw_threshold = baseline["threshold"]
+    if isinstance(raw_threshold, bool) or not isinstance(raw_threshold, (int, float)):
+        raise TypeError("Baseline report threshold must be numeric")
+    cosine_threshold = float(raw_threshold)
+    if not math.isfinite(cosine_threshold) or not 0 <= cosine_threshold <= 1:
+        raise ValueError("Baseline report threshold must be a finite value in [0, 1]")
     print(
         f"Matched {len(rows)} reviewed pairs; "
         f"{sum(r['label'] == 'duplicate' for r in rows)} duplicates / "
@@ -205,12 +218,12 @@ def inference(args: argparse.Namespace) -> dict[str, Any] | None:
         "human_review_sha256": digest(args.review),
         "baseline_sha256": digest(args.baseline),
         "tuning_inventory_id": review["tuning_inventory_id"],
-        "cosine_threshold": float(baseline["threshold"]),
+        "cosine_threshold": cosine_threshold,
         "embedding_floor": floor,
         "reranker_threshold": cutoff,
         "summary": make_summary(
             final_rows,
-            cosine_threshold=float(baseline["threshold"]),
+            cosine_threshold=cosine_threshold,
             embedding_floor=floor,
             verifier_threshold=cutoff,
         ),
@@ -245,10 +258,14 @@ def main() -> None:
     if args.rescore_from:
         if args.review or args.baseline or args.dry_run or args.revision:
             parser.error("--rescore-from cannot be combined with --review, --baseline, --dry-run or --revision")
+        if args.output.exists():
+            raise FileExistsError(f"Refusing to overwrite previous trial: {args.output}")
         report = offline_rescore(args)
     else:
         if args.labels_from_review:
             parser.error("--labels-from-review requires --rescore-from")
+        if not args.dry_run and args.output.exists():
+            raise FileExistsError(f"Refusing to overwrite previous trial: {args.output}")
         report = inference(args)
     if report is None:  # dry-run
         return

@@ -254,3 +254,121 @@ def test_cli_offline_rescore_does_not_load_model(tmp_path):
     assert result["summary"]["two_stage"]["tp"] == 1
     assert result["summary"]["two_stage"]["fp"] == 1
     assert json.loads(old_path.read_text()) == old
+
+
+def test_cli_offline_rescore_rejects_missing_reranker_threshold(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    old = {
+        "cosine_threshold": 0.95,
+        "embedding_floor": 0.55,
+        "pairs": _scored_pairs(),
+    }
+    old_path = tmp_path / "missing_cutoff.json"
+    old_path.write_text(json.dumps(old))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(root / "src")
+    proc = subprocess.run(
+        [sys.executable, str(root / "scripts/experiment_semantic_verifier.py"),
+         "--rescore-from", str(old_path), "--output", str(tmp_path / "out.json")],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "ValueError: Saved trial lacks its original thresholds" in proc.stderr
+
+
+def test_cli_dry_run_validates_baseline_threshold(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    review = {
+        "tuning_inventory_id": "inv1",
+        "candidates": [{
+            "pair_id": "a", "label": "duplicate", "kind": "edited_copy",
+            "post_id": "x", "other_id": None,
+            "title": "story", "text": "full story", "other_title": "story", "other_text": "short story",
+        }],
+    }
+    baseline = {
+        "tuning_inventory_id": "inv1",
+        "pairs": [{
+            "pair_id": "a", "label": "duplicate", "kind": "edited_copy",
+            "post_id": "x", "other_id": None, "similarity": 0.7,
+        }],
+    }
+    review_path = tmp_path / "review.json"
+    baseline_path = tmp_path / "baseline.json"
+    review_path.write_text(json.dumps(review))
+    baseline_path.write_text(json.dumps(baseline))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(root / "src")
+
+    # Missing baseline threshold must fail during --dry-run (not after GPU inference).
+    bad = subprocess.run(
+        [sys.executable, str(root / "scripts/experiment_semantic_verifier.py"),
+         "--review", str(review_path), "--baseline", str(baseline_path), "--dry-run"],
+        cwd=root, env=env, capture_output=True, text=True, check=False,
+    )
+    assert bad.returncode != 0
+    assert "Baseline report must include a numeric threshold" in bad.stderr
+
+    # Out-of-range threshold must also fail during --dry-run.
+    baseline["threshold"] = 1.5
+    baseline_path.write_text(json.dumps(baseline))
+    out_of_range = subprocess.run(
+        [sys.executable, str(root / "scripts/experiment_semantic_verifier.py"),
+         "--review", str(review_path), "--baseline", str(baseline_path), "--dry-run"],
+        cwd=root, env=env, capture_output=True, text=True, check=False,
+    )
+    assert out_of_range.returncode != 0
+    assert "finite value in [0, 1]" in out_of_range.stderr
+
+    # Valid threshold passes --dry-run without loading a model.
+    baseline["threshold"] = 0.95
+    baseline_path.write_text(json.dumps(baseline))
+    good = subprocess.run(
+        [sys.executable, str(root / "scripts/experiment_semantic_verifier.py"),
+         "--review", str(review_path), "--baseline", str(baseline_path), "--dry-run"],
+        cwd=root, env=env, capture_output=True, text=True, check=True,
+    )
+    assert "Inputs valid." in good.stdout
+
+
+def test_cli_refuses_existing_output_before_loading_model(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    review_path = tmp_path / "review.json"
+    baseline_path = tmp_path / "baseline.json"
+    existing_out = tmp_path / "already_exists.json"
+    review_path.write_text(json.dumps({"tuning_inventory_id": "inv1", "candidates": []}))
+    baseline_path.write_text(json.dumps({"tuning_inventory_id": "inv1", "threshold": 0.95, "pairs": []}))
+    existing_out.write_text("{}")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(root / "src")
+    proc = subprocess.run(
+        [sys.executable, str(root / "scripts/experiment_semantic_verifier.py"),
+         "--review", str(review_path), "--baseline", str(baseline_path),
+         "--output", str(existing_out)],
+        cwd=root, env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode != 0
+    assert "FileExistsError: Refusing to overwrite previous trial" in proc.stderr
+    assert existing_out.read_text() == "{}"
