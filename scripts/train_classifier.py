@@ -1,4 +1,3 @@
-
 """Run CLF-02 with CLF-01-prepared JSONL records: {text, label}."""
 
 import argparse
@@ -8,8 +7,12 @@ import random
 from collections import Counter
 from functools import partial
 from pathlib import Path
+from typing import Any
 
-from asshole_ai_detector.classifier.data import load_classifier_records
+from asshole_ai_detector.classifier.data import (
+    load_classifier_records,
+    text_fingerprint,
+)
 from asshole_ai_detector.classifier.training import (
     LABEL2ID,
     LABELS,
@@ -79,19 +82,17 @@ def check_no_exact_overlap(
     train: list[dict],
     validation: list[dict],
 ) -> None:
-    """Reject exact story overlap between train and validation."""
+    """Reject exact story overlap between train and validation.
 
-    def fingerprint(text: str) -> str:
-        return hashlib.sha256(
-            text.strip().casefold().encode("utf-8")
-        ).hexdigest()
-
+    Uses the CLF-01 fingerprint (HTML entities, case and whitespace normalized),
+    so trivially different copies of a story are caught too.
+    """
     train_texts = {
-        fingerprint(item["text"])
+        text_fingerprint(item["text"])
         for item in train
     }
     validation_texts = {
-        fingerprint(item["text"])
+        text_fingerprint(item["text"])
         for item in validation
     }
 
@@ -102,6 +103,39 @@ def check_no_exact_overlap(
             f"Train/validation text overlap: "
             f"{len(overlap)} duplicates"
         )
+
+
+CHECKED_OVERLAP = "checked_exact_ids_and_text"
+
+
+def read_prepared_manifest(
+    prepared_dir: Path, *, allow_unchecked_overlap: bool = False
+) -> dict[str, Any]:
+    """Provenance from the CLF-01 manifest, for ``training_metadata.json``.
+
+    Fails unless the Golden/development overlap check was run during CLF-01
+    preparation, or the caller explicitly accepts unchecked data.
+    """
+    manifest = json.loads(
+        (prepared_dir / "classifier_manifest.json").read_text(encoding="utf-8")
+    )
+    overlap = manifest.get("aita_overlap") or {}
+
+    if overlap.get("status") != CHECKED_OVERLAP:
+        message = (
+            "CLF-01 data was prepared without the AITA Golden/development "
+            "overlap check (status: "
+            f"{overlap.get('status')!r}); rerun prepare_classifier_data.py "
+            "with --aita-prepared-dir"
+        )
+        if not allow_unchecked_overlap:
+            raise ValueError(message)
+        print(f"WARNING: {message}")
+
+    return {
+        "prepared_manifest_id": manifest.get("manifest_id"),
+        "aita_overlap": overlap,
+    }
 
 
 def main() -> None:
@@ -141,6 +175,17 @@ def main() -> None:
         default="natural",
         help="Training sampling strategy",
     )
+    parser.add_argument(
+        "--selection-metric",
+        choices=("val_macro_f1_moral", "val_macro_f1_all"),
+        default="val_macro_f1_moral",
+        help="Best-checkpoint metric (default: 4-class moral macro-F1)",
+    )
+    parser.add_argument(
+        "--allow-unchecked-aita-overlap",
+        action="store_true",
+        help="Train even if CLF-01 data skipped the Golden/dev overlap check",
+    )
 
     args = parser.parse_args()
 
@@ -155,12 +200,17 @@ def main() -> None:
         learning_rate=args.learning_rate,
         max_length=args.max_length,
         seed=args.seed,
+        selection_metric=args.selection_metric,
     )
 
     if args.prepared_data_dir is not None:
         if args.train_jsonl or args.val_jsonl:
             parser.error("Choose either prepared-data-dir or JSONL paths")
 
+        provenance = read_prepared_manifest(
+            args.prepared_data_dir,
+            allow_unchecked_overlap=args.allow_unchecked_aita_overlap,
+        )
         train_path = args.prepared_data_dir / "classifier_train.jsonl"
         val_path = args.prepared_data_dir / "classifier_validation.jsonl"
 
@@ -179,6 +229,12 @@ def main() -> None:
 
         train_path = args.train_jsonl
         val_path = args.val_jsonl
+        # Raw JSONL has no CLF-01 manifest: overlap with AITA is unknown.
+        print("WARNING: JSONL input has no CLF-01 manifest; AITA overlap not verified")
+        provenance = {
+            "prepared_manifest_id": None,
+            "aita_overlap": {"status": "unknown_jsonl_input"},
+        }
 
         train_records = load_jsonl(train_path)
         val_records = load_jsonl(val_path)
@@ -222,6 +278,8 @@ def main() -> None:
         shuffle=sampler is None,
         sampler=sampler,
         collate_fn=collator,
+        # Seeded shuffling for natural sampling too (the sampler has its own).
+        generator=torch.Generator().manual_seed(config.seed),
     )
 
     val_loader = DataLoader(
@@ -276,6 +334,8 @@ def main() -> None:
             None,
         ),
         "sampling_strategy": args.sampling,
+        "selection_metric": config.selection_metric,
+        **provenance,
     }
 
     history = run_training(

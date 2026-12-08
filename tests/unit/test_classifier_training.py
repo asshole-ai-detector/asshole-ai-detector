@@ -162,11 +162,13 @@ def test_validation_checks_five_logits(monkeypatch):
         model, [batch], "cpu"
     )
 
-    assert metrics == pytest.approx({
-        "loss": 0.3,
-        "accuracy": 1.0,
-        "macro_f1": 0.4,
-    })
+    assert metrics["loss"] == pytest.approx(0.3)
+    assert metrics["accuracy"] == pytest.approx(1.0)
+    # NTA and YTA are perfect; the other classes are absent and score 0.
+    assert metrics["macro_f1_moral"] == pytest.approx(0.5)
+    assert metrics["macro_f1_all"] == pytest.approx(0.4)
+    assert metrics["per_class"]["YTA"]["support"] == 1
+    assert metrics["confusion"]["NTA"]["NTA"] == 1
     model.eval.assert_called_once()
 
 
@@ -224,6 +226,7 @@ def test_save_and_reload_checkpoint(monkeypatch, tmp_path):
         config=SimpleNamespace(
             num_labels=5,
             id2label=ID2LABEL,
+            label2id=LABEL2ID,
         )
     )
     loaded_tokenizer = object()
@@ -305,11 +308,7 @@ def test_run_training_records_history_and_best(
     monkeypatch.setattr(
         training,
         "evaluate_one_epoch",
-        lambda *args: {
-            "loss": 0.4,
-            "accuracy": 0.8,
-            "macro_f1": 0.6,
-        },
+        lambda *args, **kwargs: fake_validation(0.6, 0.5),
     )
 
     model, tokenizer = Mock(), Mock()
@@ -331,6 +330,7 @@ def test_run_training_records_history_and_best(
     assert (
         tmp_path / "best" / "training_metadata.json"
     ).exists()
+    assert (tmp_path / "validation_outputs" / "epoch_2.jsonl").exists()
 
     model.save_pretrained.assert_called_once()
 
@@ -359,3 +359,154 @@ def test_inverse_sqrt_sampling_rejects_bad_data():
         inverse_sqrt_sample_weights([
             {"text": "Story", "label": "INVALID"}
         ])
+
+
+# Review fixes: metrics, outputs, validation and safe saving -----------------------
+
+
+def fake_validation(moral: float, all_classes: float):
+    metrics = {
+        "loss": 0.4,
+        "accuracy": 0.8,
+        "macro_f1_moral": moral,
+        "macro_f1_all": all_classes,
+        "per_class": {},
+        "confusion": {},
+    }
+    outputs = [{"index": 0, "label": "NTA", "prediction": "NTA", "logits": [1.0] * 5}]
+    return metrics, outputs
+
+
+def test_moral_macro_f1_excludes_info_from_the_average():
+    # True: NTA, YTA, INFO. The INFO example is predicted as NTA.
+    y_true, y_pred = [0, 1, 4], [0, 1, 0]
+
+    metrics = training.per_class_metrics(y_true, y_pred)
+    assert metrics["NTA"] == pytest.approx(
+        {"precision": 0.5, "recall": 1.0, "f1": 2 / 3, "support": 1, "predicted": 2}
+    )
+    # Moral: (2/3 + 1 + 0 + 0) / 4. All five: the same sum / 5.
+    assert macro_f1(y_true, y_pred, training.MORAL_CLASS_IDS) == pytest.approx(5 / 12)
+    assert macro_f1(y_true, y_pred) == pytest.approx(1 / 3)
+    assert training.confusion_matrix(y_true, y_pred)["INFO"]["NTA"] == 1
+
+
+def test_validation_can_return_every_output(monkeypatch):
+    module = ModuleType("torch")
+    module.no_grad = nullcontext
+    monkeypatch.setitem(sys.modules, "torch", module)
+
+    logits = Mock()
+    logits.shape = (2, 5)
+    logits.argmax.return_value = FakeTensor([1, 4])
+    logits.float.return_value.cpu.return_value.tolist.return_value = [
+        [0.0, 2.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 3.0],
+    ]
+    loss = Mock()
+    loss.item.return_value = 0.2
+    model = Mock(return_value=SimpleNamespace(logits=logits, loss=loss))
+
+    _, outputs = evaluate_one_epoch(
+        model, [{"labels": FakeTensor([1, 0])}], "cpu", return_outputs=True
+    )
+
+    assert outputs[1] == {
+        "index": 1,
+        "label": "NTA",
+        "prediction": "INFO",
+        "logits": [0.0, 0.0, 0.0, 0.0, 3.0],
+    }
+
+
+@pytest.mark.parametrize("rate", [float("nan"), float("inf"), 0.0])
+def test_config_rejects_non_finite_or_zero_learning_rate(rate):
+    with pytest.raises(ValueError, match="Learning rate"):
+        TrainingConfig(learning_rate=rate)
+
+
+def test_config_rejects_unknown_selection_metric():
+    with pytest.raises(ValueError, match="selection_metric"):
+        TrainingConfig(selection_metric="accuracy")
+
+
+def test_inverse_sqrt_sampling_rejects_unhashable_labels():
+    with pytest.raises(ValueError, match="Invalid"):
+        inverse_sqrt_sample_weights([{"text": "Story", "label": ["NTA"]}])
+
+
+def test_checkpoint_metadata_must_be_an_object(tmp_path):
+    (tmp_path / "training_metadata.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(TypeError, match="JSON object"):
+        load_checkpoint(tmp_path)
+
+
+def test_checkpoint_rejects_mismatched_label2id(monkeypatch, tmp_path):
+    save_checkpoint(Mock(), Mock(), tmp_path, TrainingConfig(), [])
+    wrong = dict(LABEL2ID, NTA=1, YTA=0)
+    loaded = SimpleNamespace(
+        config=SimpleNamespace(num_labels=5, id2label=ID2LABEL, label2id=wrong)
+    )
+    module = ModuleType("transformers")
+    module.AutoModelForSequenceClassification = SimpleNamespace(
+        from_pretrained=lambda *args, **kwargs: loaded
+    )
+    module.AutoTokenizer = SimpleNamespace(from_pretrained=lambda *a, **k: object())
+    monkeypatch.setitem(sys.modules, "transformers", module)
+
+    with pytest.raises(ValueError, match="incompatible"):
+        load_checkpoint(tmp_path)
+
+
+def test_run_training_refuses_a_non_empty_output_dir(tmp_path):
+    (tmp_path / "old.txt").write_text("previous run", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        run_training(Mock(), Mock(), [], [], Mock(), "cpu", TrainingConfig(), tmp_path)
+
+
+def test_run_training_selects_on_moral_macro_f1_and_replaces_best(
+    monkeypatch, tmp_path
+):
+    # Epoch 2 has the better moral score but the worse 5-class score.
+    scores = iter([fake_validation(0.3, 0.4), fake_validation(0.5, 0.2)])
+    monkeypatch.setattr(training, "train_one_epoch", lambda *args: 0.5)
+    monkeypatch.setattr(
+        training, "evaluate_one_epoch", lambda *args, **kwargs: next(scores)
+    )
+
+    def save(model, tokenizer, directory, *args):
+        directory.mkdir(parents=True)
+        # A file only the first save writes must not survive the second one.
+        name = "epoch1.bin" if not (tmp_path / "best").exists() else "epoch2.bin"
+        (directory / name).write_text("weights", encoding="utf-8")
+        (directory / "training_metadata.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(training, "save_checkpoint", save)
+
+    history = run_training(
+        Mock(), Mock(), [], [], Mock(), "cpu", TrainingConfig(epochs=2), tmp_path
+    )
+
+    assert [row.get("selected_as_best", False) for row in history] == [True, True]
+    assert sorted(p.name for p in (tmp_path / "best").iterdir()) == [
+        "epoch2.bin",
+        "training_metadata.json",
+    ]
+
+
+def test_history_is_saved_after_each_epoch(monkeypatch, tmp_path):
+    def evaluate(*args, **kwargs):
+        if (tmp_path / "history.json").exists():
+            raise RuntimeError("Colab disconnected")
+        return fake_validation(0.4, 0.3)
+
+    monkeypatch.setattr(training, "train_one_epoch", lambda *args: 0.5)
+    monkeypatch.setattr(training, "evaluate_one_epoch", evaluate)
+
+    with pytest.raises(RuntimeError, match="disconnected"):
+        run_training(
+            Mock(), Mock(), [], [], Mock(), "cpu", TrainingConfig(epochs=3), tmp_path
+        )
+
+    saved = json.loads((tmp_path / "history.json").read_text(encoding="utf-8"))
+    assert [row["epoch"] for row in saved] == [1]
