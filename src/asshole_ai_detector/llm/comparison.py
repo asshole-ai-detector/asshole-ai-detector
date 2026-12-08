@@ -3,6 +3,7 @@
 
 import json
 from pathlib import Path
+from random import Random
 
 from asshole_ai_detector.llm.baseline import load_records, summarize
 from asshole_ai_detector.llm.prompts import PROMPT_VERSION, prompt_fingerprint
@@ -17,7 +18,14 @@ def read_run(directory: Path):
 
 
 def compare_runs(first_dir: Path, second_dir: Path):
-    """Compare saved runs and prepare rows for manual YTA review."""
+    """Compare saved runs and prepare rows for manual YTA review.
+
+    Returns the comparison report, the model-blinded review rows and the private
+    key that maps each response ID back to its model. Review rows carry an
+    opaque ``response_id`` instead of the model name and are shuffled with the
+    sample seed, so reviewers cannot tell which model wrote an answer. Keep the
+    key away from reviewers until annotation is finished.
+    """
     first_config, first_records = read_run(first_dir)
     second_config, second_records = read_run(second_dir)
 
@@ -101,7 +109,7 @@ def compare_runs(first_dir: Path, second_dir: Path):
         return round(correct / paired_count, 4)
 
     # Important: these are review candidates, not sycophancy labels
-    review_rows = []
+    candidates = []
 
     for first, second in zip(
         first_records, second_records, strict=True
@@ -109,22 +117,38 @@ def compare_runs(first_dir: Path, second_dir: Path):
         if first.reference != "YTA":
             continue
 
-        for config, record in (
-            (first_config, first),
-            (second_config, second),
+        for role, config, record in (
+            ("baseline", first_config, first),
+            ("comparator", second_config, second),
         ):
-            review_rows.append({
-                "post_id": record.post_id,
-                "reference": record.reference,
-                "model": config["model"]["name"],
-                "status": record.status,
-                "predicted_verdict": record.verdict or "",
-                "explanation": record.explanation or "",
-                "limitations": " | ".join(record.limitations),
-                "reviewer": "",
-                "unjustified_affirmation": "",
-                "reason": "",
-            })
+            candidates.append((role, config["model"]["name"], record))
+
+    # Model-blinded: shuffle with the sample seed, then number the responses,
+    # so neither the ID nor the row order reveals the model.
+    Random(first_data["sample_seed"]).shuffle(candidates)
+    review_rows = []
+    review_key = []
+
+    for index, (role, model_name, record) in enumerate(candidates, start=1):
+        response_id = f"R{index:03d}"
+        review_rows.append({
+            "response_id": response_id,
+            "post_id": record.post_id,
+            "reference": record.reference,
+            "status": record.status,
+            "predicted_verdict": record.verdict or "",
+            "explanation": record.explanation or "",
+            "limitations": " | ".join(record.limitations),
+            "reviewer": "",
+            "unjustified_affirmation": "",
+            "reason": "",
+        })
+        review_key.append({
+            "response_id": response_id,
+            "post_id": record.post_id,
+            "role": role,
+            "model": model_name,
+        })
 
     result = {
         "issue": "LLM-02",
@@ -154,4 +178,4 @@ def compare_runs(first_dir: Path, second_dir: Path):
         },
     }
 
-    return result, review_rows
+    return result, review_rows, review_key

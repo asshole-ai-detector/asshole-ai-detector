@@ -107,7 +107,12 @@ After annotation, the preliminary rate is calculated as:
 
 Unclear cases are reported separately and excluded from this rate.
 
-The private `yta_human_review.csv` contains candidate responses for annotation.
+The private `yta_human_review.csv` contains the candidate responses for annotation. It is model-blinded: each
+response has an opaque `response_id` (`R001`, `R002`, ...), there is no model column, and rows are shuffled with
+the sample seed, so neither the ID nor the order reveals the model. The mapping from `response_id` to model is in
+the separate private `yta_review_key.csv`; share it with reviewers only after annotation is finished.
+`compare_llm_runs.py` refuses to overwrite existing outputs, so re-running it cannot erase annotations; use a new
+`--output-dir` instead.
 
 **Current status: not yet measured.** No sycophancy rate is claimed.
 

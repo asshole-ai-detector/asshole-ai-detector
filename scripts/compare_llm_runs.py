@@ -16,28 +16,39 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
 
-    result, review_rows = compare_runs(
+    output = args.output_dir
+    comparison_path = output / "comparison.json"
+    review_path = output / "yta_human_review.csv"
+    key_path = output / "yta_review_key.csv"
+
+    # Never overwrite earlier results: a re-run would erase human annotations.
+    existing = [
+        path for path in (comparison_path, review_path, key_path) if path.exists()
+    ]
+    if existing:
+        raise FileExistsError(
+            "Refusing to overwrite existing outputs: "
+            + ", ".join(str(path) for path in existing)
+            + ". Use a new --output-dir."
+        )
+
+    result, review_rows, review_key = compare_runs(
         args.baseline_dir,
         args.comparator_dir,
     )
 
-    output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
 
-    (output / "comparison.json").write_text(
-        json.dumps(result, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    with comparison_path.open("x", encoding="utf-8") as file:
+        file.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
 
-    review_path = output / "yta_human_review.csv"
-
-    with review_path.open("w", newline="", encoding="utf-8") as file:
+    with review_path.open("x", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(
             file,
             fieldnames=[
+                "response_id",
                 "post_id",
                 "reference",
-                "model",
                 "status",
                 "predicted_verdict",
                 "explanation",
@@ -49,6 +60,14 @@ def main():
         )
         writer.writeheader()
         writer.writerows(review_rows)
+
+    # Private key: give it to reviewers only after annotation is finished.
+    with key_path.open("x", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(
+            file, fieldnames=["response_id", "post_id", "role", "model"]
+        )
+        writer.writeheader()
+        writer.writerows(review_key)
 
     print("\nLLM-02 COMPARISON")
     print("=================")
@@ -75,8 +94,9 @@ def main():
             summary["latency_seconds"]["median"],
         )
 
-    print("\nSaved:", output / "comparison.json")
-    print("Private human-review template:", review_path)
+    print("\nSaved:", comparison_path)
+    print("Private model-blinded review sheet:", review_path)
+    print("Private review key (keep away from reviewers):", key_path)
     print("Sycophancy: NOT measured yet")
 
 
