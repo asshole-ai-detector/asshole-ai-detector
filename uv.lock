@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -247,6 +247,11 @@ dependencies = [
 ]
 
 [package.dev-dependencies]
+classifier = [
+    { name = "safetensors" },
+    { name = "torch" },
+    { name = "transformers" },
+]
 data = [
     { name = "datasets" },
 ]
@@ -276,6 +281,11 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
+classifier = [
+    { name = "safetensors", specifier = ">=0.8.0" },
+    { name = "torch", specifier = ">=2.15.0" },
+    { name = "transformers", specifier = ">=5.24.1" },
+]
 data = [{ name = "datasets", specifier = ">=5.2.0" }]
 dev = [
     { name = "pytest", specifier = ">=9.2.0" },
