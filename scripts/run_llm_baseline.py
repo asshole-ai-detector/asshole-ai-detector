@@ -46,7 +46,13 @@ def main() -> None:
     parser.add_argument("--config", type=Path, default=Path("configs/default.yaml"))
     parser.add_argument("--per-label", type=int, default=None)
     parser.add_argument("--limit", type=int, default=None, help="Run only the first N")
+    parser.add_argument("--model",type=str,default=None,help="Optional comparator model ID")
+    parser.add_argument("--revision",type=str,default=None,help="Pinned 40-character model revision")
+
     args = parser.parse_args()
+
+    if (args.model is None) != (args.revision is None):
+        parser.error("--model and --revision must be supplied together")
 
     settings_file = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     options = settings_file["llm"]["direct_baseline"]
@@ -67,8 +73,8 @@ def main() -> None:
         sample = sample[: args.limit]
 
     spec = ModelSpec(
-        name=options["model"],
-        revision=options["revision"],
+        name=args.model or options["model"],
+        revision=args.revision or options["revision"],
         dtype=options["dtype"],
         quantization=options["quantization"],
     )
@@ -90,7 +96,7 @@ def main() -> None:
         sample, client, settings, max_retries=options["max_retries"], on_record=progress
     )
     config = {
-        "issue": "LLM-01",
+        "issue": "LLM-02" if args.model else "LLM-01",
         "configuration": "direct_baseline",
         "model": vars(spec),
         "generation": settings.to_dict(),
