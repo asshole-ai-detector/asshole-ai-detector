@@ -14,6 +14,11 @@ def main():
     parser.add_argument("--baseline-dir", type=Path, required=True)
     parser.add_argument("--comparator-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--allow-historical-prompt",
+        action="store_true",
+        help="Compare runs whose shared prompt differs from the current prompts.py",
+    )
     args = parser.parse_args()
 
     output = args.output_dir
@@ -35,6 +40,7 @@ def main():
     result, review_rows, review_key = compare_runs(
         args.baseline_dir,
         args.comparator_dir,
+        require_current_prompt=not args.allow_historical_prompt,
     )
 
     output.mkdir(parents=True, exist_ok=True)
@@ -86,6 +92,8 @@ def main():
             summary["consensus_agreement"]["rate"],
         )
         print("Paired agreement:", model["paired_agreement"])
+        print("Macro-F1:", model["macro_f1"]["macro_f1"])
+        print("Paired Macro-F1:", model["paired_macro_f1"]["macro_f1"])
         print("Valid responses:", summary["valid"])
         print("Failures:", summary["failures"])
         print("Predictions:", summary["predicted_verdicts"])

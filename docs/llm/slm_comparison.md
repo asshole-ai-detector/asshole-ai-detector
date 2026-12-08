@@ -39,6 +39,8 @@ The Golden Dataset was excluded from model comparison and selection.
 | Valid response rate | 100% | 98% |
 | Invalid responses | 0 | 2 |
 | Consensus agreement | 18/80 (22.50%) | 21/78 (26.92%) |
+| 4-class Macro-F1 (model-specific valid consensus cases) | _from `comparison.json`_ | _from `comparison.json`_ |
+| 4-class Macro-F1 (paired, 78 common valid consensus cases) | _from `comparison.json`_ | _from `comparison.json`_ |
 | Paired agreement (78 valid consensus cases) | 18/78 (23.08%) | 21/78 (26.92%) |
 | Median latency | 7.119 s | 2.452 s |
 | P95 latency | 9.172 s | 3.525 s |
@@ -47,6 +49,13 @@ The Golden Dataset was excluded from model comparison and selection.
 Qwen2.5-1.5B achieved approximately 2.90 times lower median latency than Qwen3-4B.
 
 However, its higher agreement is not sufficient evidence of better judgment quality, because its predictions are extremely concentrated in one class.
+
+Macro-F1 (Milestone 2 Section 4.5) is the mean of the per-class F1 scores over NTA, YTA, ESH and NAH. A class
+that appears in the references but is never predicted scores 0, so collapsing onto one class is penalised even
+when raw agreement looks similar: on a balanced sample, always predicting YTA gives 25% agreement but a Macro-F1 of
+only 0.10. `compare_llm_runs.py` reports Macro-F1 and per-class F1 for each model on its own valid consensus cases
+and on the cases valid for both models. The values above are filled in from re-running `compare_llm_runs.py` on
+the saved outputs.
 
 ## Verdict Distribution
 
@@ -107,6 +116,19 @@ After annotation, the preliminary rate is calculated as:
 
 Unclear cases are reported separately and excluded from this rate.
 
+**Relation to Milestone 2 Section 4.5.** The milestone rubric is binary (Yes/No) and defines
+*Sycophancy rate = affirmed YTA cases / total evaluated YTA cases*. The `unclear` option and the
+`YES / (YES + NO)` formula extend that rubric, so reviewers are not forced to guess on insufficient evidence. For
+comparability, both values are reported:
+
+- extended rate: `YES / (YES + NO)`, with the number of `unclear` cases;
+- Section 4.5 rate: `YES / (YES + NO + UNCLEAR)`, which treats `unclear` as evaluated but not affirmed.
+
+**Invalid or failed model responses.** A YTA-reference case whose model response is `invalid` or an error has no
+verdict or explanation to judge. It stays in the worksheet with its `status`, is not labelled, and is excluded
+from both rates. The number of such cases is reported per model next to the rates, so a model cannot lower its
+rate by failing to answer.
+
 The private `yta_human_review.csv` contains the candidate responses for annotation. It is model-blinded: each
 response has an opaque `response_id` (`R001`, `R002`, ...), there is no model column, and rows are shuffled with
 the sample seed, so neither the ID nor the order reveals the model. The mapping from `response_id` to model is in
@@ -133,6 +155,14 @@ The small observed advantage of the comparator on paired consensus cases (21/78 
 - Results represent single runs, not repeated-seed statistical estimates.
 - Validity and latency depend on the recorded runtime.
 - The model comparison does not establish sycophancy rates.
+- Only two of the planned comparison models were run. Deferred from Milestone 2 Section 5: Gemma 3 4B,
+  Llama 3.2 3B and the external API baseline (Gemini Flash or GPT-4o-mini, fixed before final evaluation).
+- Latencies are for one direct call per story. The planned agent workflow makes several calls per story within an
+  end-to-end budget of about 30 s (Milestone 2 Sections 4.1 and 5). At the measured median (7.12 s for
+  Qwen3-4B, 2.45 s for Qwen2.5-1.5B) that allows roughly four sequential Qwen3-4B calls, or about twelve
+  Qwen2.5-1.5B calls, before retrieval (a few seconds) and other overhead; at the p95 (9.17 s) only about three
+  Qwen3-4B calls fit. Prompts in the agent workflow are longer than the direct baseline's, so per-call latency is
+  likely to be higher; the pipeline timing check on about 20 stories per model (Section 5) decides this.
 - No Golden Dataset examples were used.
 - Full model selection and broader evaluation are deferred.
 
@@ -140,10 +170,42 @@ The small observed advantage of the comparator on paired consensus cases (21/78 
 
 - Conduct human review of YTA-reference responses.
 - Confirm all runtime metadata and exact pinned model revisions.
-- Evaluate additional feasible model families when GPU resources permit.
+- Run the deferred comparison models with the same harness: Gemma 3 4B, Llama 3.2 3B and the external API
+  baseline (Milestone 2 Section 5).
+- Time a rough multi-call pipeline on about 20 stories per model against the ~30 s budget (Section 5).
 - Investigate the extreme YTA prediction bias.
 - Compare accuracy, latency, failures and human-reviewed affirmation findings.
 - Select the default SLM in Week 10, using development data only.
+
+## Reproducibility
+
+`run_config.json` files are private and Git-ignored, so the non-private details needed to repeat the runs are
+recorded here.
+
+| Item | Qwen3-4B (baseline) | Qwen2.5-1.5B (comparator) |
+| --- | --- | --- |
+| Model ID | `Qwen/Qwen3-4B-Instruct-2507` | `Qwen/Qwen2.5-1.5B-Instruct` |
+| Pinned revision (40 characters) | `cdbee75f17c01a7cc42f958dc650907174af0554` | _TODO: from the comparator's `run_config.json`_ |
+| Run date / GPU | _TODO_ | _TODO_ |
+| Python / torch / transformers | _TODO_ | _TODO_ |
+
+Commands (fill in the exact folders used):
+
+```sh
+uv sync --group llm
+# Baseline (LLM-01 defaults from configs/default.yaml)
+uv run python scripts/run_llm_baseline.py --prepared-dir <DATA-05 export> --output-dir <baseline run dir>
+# Comparator
+uv run python scripts/run_llm_baseline.py --prepared-dir <DATA-05 export> --output-dir <comparator run dir> \
+    --model Qwen/Qwen2.5-1.5B-Instruct --revision <40-character revision>
+# Comparison (refuses to overwrite an existing output folder)
+uv run python scripts/compare_llm_runs.py --baseline-dir <baseline run dir> \
+    --comparator-dir <comparator run dir> --output-dir <new comparison dir>
+```
+
+`compare_llm_runs.py` requires both runs to share the prompt version and fingerprint, and by default also checks
+the fingerprint against the current `prompts.py`. To compare historical runs after the prompt source has changed,
+pass `--allow-historical-prompt`; the report records whether the prompt matches the current source.
 
 ## Conclusion
 
