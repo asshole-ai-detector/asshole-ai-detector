@@ -98,9 +98,11 @@ def test_reject_invalid_aggregation_scores(forward, reverse, method):
 def _scored_pairs():
     return [
         {"pair_id": "p1", "kind": "nearest_neighbour", "label": "duplicate",
+         "post_id": "post1", "other_id": "other1", "tuning_inventory_id": "inv1",
          "embedding_similarity": 0.64, "verifier_forward": 0.98,
          "verifier_reverse": 0.18, "verifier_score": 0.18},
         {"pair_id": "p2", "kind": "nearest_neighbour", "label": "duplicate",
+         "post_id": "post2", "other_id": "other2", "tuning_inventory_id": "inv1",
          "embedding_similarity": 0.78, "verifier_forward": 0.8,
          "verifier_reverse": 0.7, "verifier_score": 0.7},
     ]
@@ -112,6 +114,9 @@ def test_aggregation_does_not_mutate_saved_scores():
     assert original[0]["verifier_score"] == 0.18
     assert revised[0]["verifier_score"] == pytest.approx(0.58)
     assert revised[1]["verifier_score"] == pytest.approx(0.75)
+    assert revised[0]["post_id"] == "post1"
+    assert revised[0]["other_id"] == "other1"
+    assert revised[0]["tuning_inventory_id"] == "inv1"
     assert original != revised
     with pytest.raises(ValueError, match="Repeated"):
         aggregate_pairs(original + [original[0]])
@@ -119,14 +124,71 @@ def test_aggregation_does_not_mutate_saved_scores():
 
 def test_revised_human_labels_and_pair_validation():
     original = _scored_pairs()
-    review = {"candidates": [
-        {"pair_id": "p1", "kind": "nearest_neighbour", "label": "not_duplicate"},
-        {"pair_id": "p2", "kind": "nearest_neighbour", "label": "duplicate"},
-    ]}
+    review = {
+        "tuning_inventory_id": "inv1",
+        "candidates": [
+            {"pair_id": "p1", "kind": "nearest_neighbour", "post_id": "post1",
+             "other_id": "other1", "label": "not_duplicate"},
+            {"pair_id": "p2", "kind": "nearest_neighbour", "post_id": "post2",
+             "other_id": "other2", "label": "duplicate"},
+        ],
+    }
     updated, changed = relabel_pairs_from_review(original, review)
     assert changed == ["p1"]
     assert original[0]["label"] == "duplicate"
     assert updated[0]["label"] == "not_duplicate"
+
+    # Reject a regenerated review pointing to a different nearest neighbour.
+    bad_other = {
+        "tuning_inventory_id": "inv1",
+        "candidates": [
+            {**review["candidates"][0], "other_id": "different_neighbour"},
+            review["candidates"][1],
+        ],
+    }
+    with pytest.raises(ValueError, match="other_id"):
+        relabel_pairs_from_review(original, bad_other)
+
+    # Reject mismatched post_id.
+    bad_post = {
+        "tuning_inventory_id": "inv1",
+        "candidates": [
+            {**review["candidates"][0], "post_id": "different_post"},
+            review["candidates"][1],
+        ],
+    }
+    with pytest.raises(ValueError, match="post_id"):
+        relabel_pairs_from_review(original, bad_post)
+
+    # Reject mismatched or missing tuning_inventory_id.
+    with pytest.raises(ValueError, match="tuning inventories"):
+        relabel_pairs_from_review(original, {**review, "tuning_inventory_id": "inv2"})
+    with pytest.raises(ValueError, match="tuning_inventory_id"):
+        relabel_pairs_from_review(original, {"candidates": review["candidates"]})
+
+    # Reject legacy saved pairs missing identity/inventory metadata.
+    legacy = [{k: v for k, v in row.items() if k not in ("post_id", "other_id")} for row in original]
+    with pytest.raises(ValueError, match="Missing post_id"):
+        relabel_pairs_from_review(legacy, review)
+
+    # Allow other_id=None on matching edited_copy pairs.
+    edited_pair = [{
+        "pair_id": "e1", "kind": "edited_copy", "label": "duplicate",
+        "post_id": "post1", "other_id": None, "tuning_inventory_id": "inv1",
+        "embedding_similarity": 0.9, "verifier_forward": 0.9,
+        "verifier_reverse": 0.9, "verifier_score": 0.9,
+    }]
+    edited_review = {
+        "tuning_inventory_id": "inv1",
+        "candidates": [{
+            "pair_id": "e1", "kind": "edited_copy", "post_id": "post1",
+            "other_id": None, "label": "not_duplicate",
+        }],
+    }
+    edited_updated, edited_changed = relabel_pairs_from_review(edited_pair, edited_review)
+    assert edited_changed == ["e1"]
+    assert edited_updated[0]["other_id"] is None
+
     review["candidates"][0]["kind"] = "edited_copy"
     with pytest.raises(ValueError, match="kind"):
         relabel_pairs_from_review(original, review)
@@ -148,15 +210,21 @@ def test_cli_offline_rescore_does_not_load_model(tmp_path):
         "status": "EXPLORATORY_NOT_VALIDATED",
         "model": "Qwen/Qwen3-Reranker-0.6B",
         "model_revision": "pinned-test-revision",
+        "tuning_inventory_id": "inv1",
         "cosine_threshold": 0.95,
         "embedding_floor": 0.55,
         "reranker_threshold": 0.5,
         "pairs": _scored_pairs(),
     }
-    review = {"candidates": [
-        {"pair_id": "p1", "kind": "nearest_neighbour", "label": "not_duplicate"},
-        {"pair_id": "p2", "kind": "nearest_neighbour", "label": "duplicate"},
-    ]}
+    review = {
+        "tuning_inventory_id": "inv1",
+        "candidates": [
+            {"pair_id": "p1", "kind": "nearest_neighbour", "post_id": "post1",
+             "other_id": "other1", "label": "not_duplicate"},
+            {"pair_id": "p2", "kind": "nearest_neighbour", "post_id": "post2",
+             "other_id": "other2", "label": "duplicate"},
+        ],
+    }
     old_path = tmp_path / "old.json"
     label_path = tmp_path / "labels.json"
     new_path = tmp_path / "average.json"
@@ -180,6 +248,9 @@ def test_cli_offline_rescore_does_not_load_model(tmp_path):
     assert result["score_aggregation"] == "average"
     assert result["annotation_revision"]["changed_pair_ids"] == ["p1"]
     assert result["pairs"][0]["verifier_score"] == pytest.approx(0.58)
+    assert result["pairs"][0]["post_id"] == "post1"
+    assert result["pairs"][0]["other_id"] == "other1"
+    assert result["pairs"][0]["tuning_inventory_id"] == "inv1"
     assert result["summary"]["two_stage"]["tp"] == 1
     assert result["summary"]["two_stage"]["fp"] == 1
     assert json.loads(old_path.read_text()) == old

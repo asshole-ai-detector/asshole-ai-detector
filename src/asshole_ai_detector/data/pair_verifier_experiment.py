@@ -38,21 +38,23 @@ def aggregate_pairs(
         if pair_id in seen:
             raise ValueError(f"Repeated pair ID: {pair_id}")
         seen.add(pair_id)
-        result.append(
-            {
-                "pair_id": pair_id,
-                "kind": row["kind"],
-                "label": row["label"],
-                "embedding_similarity": float(row["embedding_similarity"]),
-                "verifier_forward": float(row["verifier_forward"]),
-                "verifier_reverse": float(row["verifier_reverse"]),
-                "verifier_score": aggregate_verifier_score(
-                    float(row["verifier_forward"]),
-                    float(row["verifier_reverse"]),
-                    method=method,
-                ),
-            }
-        )
+        entry = {
+            "pair_id": pair_id,
+            "kind": row["kind"],
+            "label": row["label"],
+            "embedding_similarity": float(row["embedding_similarity"]),
+            "verifier_forward": float(row["verifier_forward"]),
+            "verifier_reverse": float(row["verifier_reverse"]),
+            "verifier_score": aggregate_verifier_score(
+                float(row["verifier_forward"]),
+                float(row["verifier_reverse"]),
+                method=method,
+            ),
+        }
+        for field in ("post_id", "other_id", "tuning_inventory_id"):
+            if field in row:
+                entry[field] = row[field]
+        result.append(entry)
         if result[-1]["label"] not in LABELS:
             raise ValueError(f"Invalid label for {pair_id}")
         if not math.isfinite(result[-1]["embedding_similarity"]) or not -1 <= result[-1]["embedding_similarity"] <= 1:
@@ -73,16 +75,30 @@ def relabel_pairs_from_review(
     candidates = review.get("candidates")
     if not isinstance(candidates, list):
         raise TypeError("Expected review JSON with a candidates list")
+    inventory_id = review.get("tuning_inventory_id")
+    if not inventory_id:
+        raise ValueError("Review must include a non-empty tuning_inventory_id")
     by_id = {c["pair_id"]: c for c in candidates}
     ids = {p["pair_id"] for p in pairs}
-    if len(by_id) != len(candidates) or len(ids) != len(pairs) or ids != set(by_id):
+    if not pairs or len(by_id) != len(candidates) or len(ids) != len(pairs) or ids != set(by_id):
         raise ValueError("Review pair IDs must exactly match saved scores")
     updated = []
     changed = []
     for pair in pairs:
         candidate = by_id[pair["pair_id"]]
+        if not pair.get("tuning_inventory_id") or pair["tuning_inventory_id"] != inventory_id:
+            raise ValueError(
+                f"Saved scores and review come from different tuning inventories: {pair['pair_id']}"
+            )
         if candidate["kind"] != pair["kind"]:
             raise ValueError(f"Pair kind mismatch: {pair['pair_id']}")
+        for field in ("post_id", "other_id"):
+            if field not in pair or field not in candidate:
+                raise ValueError(f"Missing {field} for {pair['pair_id']}")
+            if field == "post_id" and not pair[field]:
+                raise ValueError(f"Missing post_id for {pair['pair_id']}")
+            if candidate[field] != pair[field]:
+                raise ValueError(f"Mismatched {field} for {pair['pair_id']}")
         label = candidate["label"]
         if label not in LABELS:
             raise ValueError(f"Invalid human label: {pair['pair_id']}")
@@ -134,6 +150,9 @@ def check_review_and_baseline(
                 "pair_id": candidate["pair_id"],
                 "kind": candidate["kind"],
                 "label": candidate["label"],
+                "post_id": candidate["post_id"],
+                "other_id": candidate["other_id"],
+                "tuning_inventory_id": review["tuning_inventory_id"],
                 "embedding_similarity": score,
                 "title": candidate["title"],
                 "text": candidate["text"],

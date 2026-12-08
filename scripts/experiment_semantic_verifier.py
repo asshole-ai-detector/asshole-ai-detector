@@ -181,6 +181,9 @@ def inference(args: argparse.Namespace) -> dict[str, Any] | None:
             "embedding_similarity": row["embedding_similarity"],
             "verifier_forward": scores[2 * idx],
             "verifier_reverse": scores[2 * idx + 1],
+            "post_id": row["post_id"],
+            "other_id": row["other_id"],
+            "tuning_inventory_id": row["tuning_inventory_id"],
         }
         for idx, row in enumerate(rows)
     ]
@@ -201,6 +204,7 @@ def inference(args: argparse.Namespace) -> dict[str, Any] | None:
         "elapsed_seconds_including_model_load": round(time.perf_counter() - start, 3),
         "human_review_sha256": digest(args.review),
         "baseline_sha256": digest(args.baseline),
+        "tuning_inventory_id": review["tuning_inventory_id"],
         "cosine_threshold": float(baseline["threshold"]),
         "embedding_floor": floor,
         "reranker_threshold": cutoff,
