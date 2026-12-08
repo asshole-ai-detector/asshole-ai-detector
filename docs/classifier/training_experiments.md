@@ -37,8 +37,8 @@ The two experiments below were run before this change, so they selected checkpoi
 ## Sequence length
 
 Both experiments used `--max-length 256`, while the Milestone 2 / `configs/default.yaml` limit is 512 tokens.
-_Reason (to confirm by the person who ran the experiments): shorter sequences keep each epoch within the Colab T4
-time and memory budget for these first runs._
+Shorter sequences were used for these initial baseline runs to keep each epoch within the Colab T4 time and memory
+budget.
 
 Caveat: RoBERTa keeps only the first 256 tokens, so the end of longer stories (often where the conflict is
 resolved) is cut. AITA posts are around 500 tokens on average, so this affects most posts at evaluation and
