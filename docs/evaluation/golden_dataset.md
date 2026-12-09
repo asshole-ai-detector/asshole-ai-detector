@@ -1,4 +1,3 @@
-
 # EVAL-01 — Golden Dataset Candidate Selection
 
 ## Overview
@@ -21,10 +20,19 @@ human annotation and adjudication.
 
 ## Input
 
-DATA-04 deduplicates validated DATA-02/DATA-03 cases across the combined
-provider train and test inputs. It draws the held-out pool (default 800) and
-development set (default 500) from provider test cases. Retained provider
-train cases supply retrieval. Surplus test cases remain unused.
+DATA-04 / DATA-05 clean and label the original Hugging Face train and test
+records, deduplicate across their union, and use the `combined_stratified`
+strategy to allocate isolated partitions. The default preparation produces:
+
+- An 800-case held-out Golden candidate pool.
+- A 500-case development set.
+- The remaining accepted cases as RAG candidates.
+
+Both original provider partitions can contribute to each resulting partition.
+The original Hugging Face test split is no longer treated as the exclusive
+evaluation source. Under `combined_stratified`, `unused_test.jsonl` is empty.
+The legacy `provider_test` strategy remains available when explicitly chosen;
+it is not the current CLI default.
 
 Pass the resulting `SplitResult` to `select_golden_candidates`. It reads
 `split.golden_candidates` (an alias for `split.held_out`) and takes the manifest ID
@@ -32,6 +40,9 @@ and pinned source revision directly from `split.manifest`. The selector checks
 the full pool against the manifest before applying nominations, exclusions,
 or quotas. A missing, extra, repeated, or cross-partition pool ID raises an error.
 Keep the cases together with the manifest returned by DATA-04.
+
+The 800-case pool is preliminary; EVAL-01 selects up to 200 candidates for
+human review, not an already completed Golden Dataset.
 
 ## Selection Rules
 
@@ -59,16 +70,22 @@ fill its quota.
 
 ## Run selection and preliminary validation
 
-Start with validated `train_cases` and `test_cases` from the same pinned
-`source_revision`, the original `provider_test_ids`, and a coordinator's set of
-human-nominated held-out IDs (`nominated_ids`, possibly empty). If DATA-04 has
-already supplied `split`, start at the selection call.
+Generate the DATA-05 export with the current `combined_stratified` configuration,
+if it has not already been prepared:
+
+```bash
+uv run --group data python scripts/prepare_data.py --output-dir artifacts/data-combined-v2
+```
+
+The output directory must be new or empty. Do not mix exports produced under
+different split manifests. Load the complete prepared dataset rather than
+calling `split_cases()` without a strategy argument (which uses the legacy
+`provider_test` default):
 
 ```python
 from pathlib import Path
 
-from asshole_ai_detector.data.deduplication import deduplicate_cases
-from asshole_ai_detector.data.splits import split_cases
+from asshole_ai_detector.data.pipeline import load_prepared
 from asshole_ai_detector.evaluation.golden_selection import (
     export_golden_candidates,
     export_selection_report,
@@ -76,12 +93,12 @@ from asshole_ai_detector.evaluation.golden_selection import (
 )
 from asshole_ai_detector.evaluation.golden_validation import validate_golden_selection
 
-deduplicated = deduplicate_cases(
-    [*train_cases, *test_cases], preferred_ids=provider_test_ids
-)
-split = split_cases(
-    deduplicated.cases, test_ids=provider_test_ids, source_revision=source_revision
-)
+prepared = load_prepared(Path("artifacts/data-combined-v2"), strict=True)
+split = prepared.splits
+assert split.manifest.strategy == "combined_stratified"
+
+# Replace with coordinator-approved nominations after manual review.
+nominated_ids = set()
 result = select_golden_candidates(
     split, missing_context_review_ids=nominated_ids, seed=42
 )
@@ -90,20 +107,57 @@ if report.errors:
     raise ValueError(report.errors)
 # Record report.warnings with the preliminary outputs.
 
+print("Manifest:", split.manifest.manifest_id)
+print("Selected:", result.selected_counts)
+print("Shortages:", result.shortages)
+print("Warnings:", report.warnings)
+
 export_golden_candidates(
     result,
     Path("artifacts/annotations/golden_candidates.json"),
 )
-
 export_selection_report(
     result,
     Path("artifacts/annotations/golden_selection_report.json"),
 )
 ```
 
+The original normalized source rows, including INFO comments, remain available
+through `prepared.golden_sources[case_id]` for subsequent source reconciliation.
 Both exports are coordinator-only. They contain candidate metadata or aggregate
 counts and omit narratives and comments. Each export requires a new output path
 unless the coordinator explicitly requests overwrite.
+
+With no nominated missing-context cases, the corresponding 20-case shortage is
+expected. Preliminary validation may warn about unfinished semantic duplicate
+checks; neither condition means a completed or approved Golden Dataset.
+
+## Real-data integration verification
+
+A preliminary EVAL-01 run against the combined-stratified DATA-04 export from
+the pinned AITA dataset used selection seed 42 and recorded this split manifest:
+
+`5506faef3debe7fa2d49f26b31b3e886c396727118a8bb2bce124f3de89c1c8e`
+
+| Category | Selected | Shortage |
+|---|---:|---:|
+| NTA | 40 | 0 |
+| YTA | 40 | 0 |
+| ESH | 40 | 0 |
+| NAH | 40 | 0 |
+| Disputed | 20 | 0 |
+| Missing context | 0 | 20 |
+| **Total** | **180** | **20** |
+
+Validation reported **zero errors**. The warnings were `Semantic duplicate scan
+not verified` and `Selection has category shortages`. The automatic categories
+filled their quotas, but the coordinator has not yet nominated the 20
+missing-context cases, and semantic isolation still requires RAG-04 verification.
+
+This records a local real-data verification, **not an automated CI test** and not
+a final Golden evaluation. A repeated run must check that its generated split
+manifest matches the intended dataset snapshot; if the dataset or configuration
+changes, record the new manifest and rerun selection.
 
 ## Human Annotation
 
@@ -331,11 +385,14 @@ indexing, threshold tuning and model selection throughout.
 
 ## Current Status
 
-The integrated selection, validation, and review-preparation workflow is tested
-with synthetic cases. A final dataset still requires a real pinned split, a
-verified semantic scan, sufficient eligible candidates and human nominations,
-independent annotation, adjudication, final quota and source checks, and a
-dataset freeze.
+The EVAL-01 selection, validation, and review-preparation code is implemented
+and covered by synthetic tests. A preliminary real-data run with the
+combined-stratified DATA-04 export selected 180 candidates with zero validation
+errors; the automatically selectable categories filled their quotas.
+
+The final dataset still requires 20 human-nominated missing-context cases,
+verified semantic isolation from RAG-04, independent annotations, adjudication,
+final quota and source checks, and a dataset freeze.
 
 ## References
 

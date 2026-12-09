@@ -1,0 +1,139 @@
+"""Run the LLM-01 direct baseline on a fixed development sample.
+
+Needs ``uv sync --group llm`` and a GPU (Colab T4 is enough). Reads only the
+development partition of a DATA-05 export; Golden candidates are never used.
+Outputs go to a new folder under ``artifacts/`` (Git-ignored): run_config.json,
+outputs.jsonl (private raw answers) and summary.json.
+"""
+
+import argparse
+import json
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+
+import yaml
+
+from asshole_ai_detector.data.pipeline import load_prepared
+from asshole_ai_detector.llm.baseline import (
+    OUTPUTS_FILE,
+    run_baseline,
+    select_development_sample,
+    write_run,
+)
+from asshole_ai_detector.llm.client import (
+    GenerationSettings,
+    ModelSpec,
+    TransformersChatClient,
+)
+from asshole_ai_detector.llm.prompts import PROMPT_VERSION, prompt_fingerprint
+
+
+def git_commit() -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return result.stdout.strip()
+
+
+def model_spec(
+    model: str | None, revision: str | None, options: dict
+) -> ModelSpec:
+    """Model from the CLI if given, else the configured LLM-01 default.
+
+    Uses ``is not None`` so an empty ``--model ""`` or ``--revision ""`` reaches
+    ``ModelSpec`` and is rejected, instead of silently falling back to the
+    default model's name or revision.
+    """
+    return ModelSpec(
+        name=model if model is not None else options["model"],
+        revision=revision if revision is not None else options["revision"],
+        dtype=options["dtype"],
+        quantization=options["quantization"],
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prepared-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--config", type=Path, default=Path("configs/default.yaml"))
+    parser.add_argument("--per-label", type=int, default=None)
+    parser.add_argument("--limit", type=int, default=None, help="Run only the first N")
+    parser.add_argument("--model",type=str,default=None,help="Optional comparator model ID")
+    parser.add_argument("--revision",type=str,default=None,help="Pinned 40-character model revision")
+
+    args = parser.parse_args()
+
+    if (args.model is None) != (args.revision is None):
+        parser.error("--model and --revision must be supplied together")
+
+    settings_file = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    options = settings_file["llm"]["direct_baseline"]
+    if options["prompt_version"] != PROMPT_VERSION:
+        raise ValueError("Configured prompt_version differs from llm/prompts.py")
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+        raise FileExistsError(f"Output folder is not empty: {args.output_dir}")
+
+    prepared = load_prepared(args.prepared_dir)
+    manifest = prepared.splits.manifest
+    per_label = args.per_label or options["sample_per_label"]
+    sample = select_development_sample(
+        prepared.splits.development, per_label=per_label, seed=options["seed"]
+    )
+    if {case.post_id for case in sample} & manifest.held_out_ids:
+        raise ValueError("The baseline sample must not contain Golden candidates")
+    if args.limit is not None:
+        sample = sample[: args.limit]
+
+    spec = model_spec(args.model, args.revision, options)
+    settings = GenerationSettings(
+        max_new_tokens=options["max_new_tokens"],
+        do_sample=options["do_sample"],
+        seed=options["seed"],
+    )
+    client = TransformersChatClient(spec)
+    started = datetime.now(UTC).isoformat()
+
+    def progress(record) -> None:
+        print(
+            f"{record.post_id}: {record.status} {record.verdict or record.error} "
+            f"({record.latency_seconds:.1f}s)"
+        )
+
+    records = run_baseline(
+        sample, client, settings, max_retries=options["max_retries"], on_record=progress
+    )
+    config = {
+        "issue": "LLM-02" if args.model is not None else "LLM-01",
+        "configuration": "direct_baseline",
+        "model": vars(spec),
+        "generation": settings.to_dict(),
+        "max_retries": options["max_retries"],
+        "prompt_version": PROMPT_VERSION,
+        "prompt_sha256": prompt_fingerprint(),
+        "data": {
+            "prepared_dir": str(args.prepared_dir),
+            "partition": "development",
+            "manifest_id": manifest.manifest_id,
+            "source_revision": manifest.source_revision,
+            "sample_per_label": per_label,
+            "sample_seed": options["seed"],
+            "limit": args.limit,
+            "post_ids": [case.post_id for case in sample],
+        },
+        "environment": client.environment(),
+        "git_commit": git_commit(),
+        "started_at": started,
+        "finished_at": datetime.now(UTC).isoformat(),
+    }
+    summary = write_run(args.output_dir, config, records)
+    print(json.dumps(summary, indent=2))
+    print(f"\nPrivate outputs ({OUTPUTS_FILE}) saved to: {args.output_dir}")
+
+
+if __name__ == "__main__":
+    main()

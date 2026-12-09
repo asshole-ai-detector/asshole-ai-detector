@@ -9,9 +9,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_PYTHON: "3.12"
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -20,23 +28,41 @@ jobs:
         uses: astral-sh/setup-uv@v10.3.3
         with:
           enable-cache: true
+          cache-dependency-glob: uv.lock
 
-      - name: Install Python
-        run: uv python install 3.11
-
-      - name: Install project dependencies
-        run: uv sync --frozen
+      - name: Install project and index dependencies
+        run: uv sync --frozen --group index
 
       - name: Lint
-        run: uv run --frozen ruff check .
+        run: uv run --no-sync ruff check .
 
-      - name: Test (when tests exist)
-        run: |
-          if find tests -type f -name 'test_*.py' -print -quit | grep -q .; then
-            uv run --frozen pytest -q
-          else
-            echo "No tests collected yet; add tests as features are implemented."
-          fi
+      # Enable after the one-time formatting PR is merged:
+      # - name: Format check
+      #   run: uv run --no-sync ruff format --check .
 
-# Intentionally no GPU/model download and no full data processing in CI.
-# As heavier ML dependencies are added, consider a lighter CI dependency group.
+      - name: Test
+        run: uv run --no-sync pytest -q
+
+  # Windows only runs the persistent-index tests (file locking differs from Linux).
+  # Uses synthetic data and embeddings; no model downloads or full data processing.
+  windows-index:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install project and index dependencies
+        run: uv sync --frozen --group index
+
+      - name: Test persistent ChromaDB index
+        run: uv run --no-sync pytest tests/integration/test_persistent_index.py -q
+
+      - name: Test persistent index demo
+        run: uv run --no-sync python scripts/demo_index.py

@@ -157,7 +157,7 @@ The model is instruction-aware and accepts long inputs, so titles and posts neve
 5. **Retrieval disagreement:** the normalized Shannon entropy of the neighbor verdict distribution (0 \= all weight on one class, 1 \= uniform over the four classes). This is the retrieval-disagreement signal used by the “Split” tier in Section 4.2, together with disputed\_share. Its threshold is a development-set parameter, tuned and frozen together with m\_low, m\_high and t\_info.  
 6. **Evidence selection (verdict-balanced):** from the top-15, take the highest-scoring post of each top\_verdict class present (up to 4), then fill to 5 cases with the highest-scoring unused posts. For each case, include up to 3 comments (the highest-ranked comment of each distinct verdict, at most 60 words each) with their comment\_id.  
 7. **Retrieval confidence:** the mean reranker score of the top-5 posts.  
-8. **Retry rule:** if the best reranker score is below the threshold (initially 0.5), the query is rebuilt once from a deterministic template filled with the relationship, trigger and actions returned by neutralize\_narrative, with no additional LLM call, and steps 2–7 are repeated. If the score is still below the threshold, the result is returned with its low retrieval\_confidence, and the agent treats retrieval as weak evidence.
+8. **Retry rule:** if no cases are returned or the best reranker score is below the threshold (initially 0.5), the query is rebuilt once from a deterministic template filled with the relationship, trigger and actions returned by neutralize\_narrative, with no additional LLM call, and steps 2–7 are repeated. If evidence remains missing or below threshold, the agent records it as unavailable or weak evidence. Empty results have zero retrieval confidence and no verdict-distribution or disagreement statistics; they never imply agreement.
 
 #### **3.6 Ingestion of new data**
 
@@ -216,7 +216,7 @@ The RoBERTa classifier described in Section 5 will provide the primary verdict p
 | **Decision Point**                                   | **Options**                            | **Criterion**                                                                                                                                                                                                                                                                           |
 | ---------------------------------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Is the story complete enough?                        | Request clarification / Proceed        | Initial structural check evaluates missing facts; subsequent check assesses if classifier's INFO probability exceeds `t_info`. If clean, scenario is marked "assumed complete".                                                                                                         |
-| Is retrieval sufficiently relevant?                  | Proceed / Reformulate and retry once   | The best reranker score falls below the retrieval threshold (initially 0.5). Disagreement among retrieved verdicts is recorded as an uncertainty signal.                                                                                                                                |
+| Is retrieval sufficiently relevant?                  | Proceed / Reformulate and retry once   | No cases are returned, or the best reranker score falls below the retrieval threshold (initially 0.5). After one retry, missing or weak evidence is recorded as a limitation; disagreement is recorded as an uncertainty signal. |
 | Does the preliminary assessment pass the bias check? | Accept / Revise once                   | One or more bias checks identify unsupported claims, inconsistent responsibility attribution or unjustified agreement with the narrator.                                                                                                                                                |
 | How should the verdict be presented?                 | Confident / Leaning / Split / Withhold | Strict hierarchical priority: Withhold > Split > Leaning > Confident, evaluating missing facts/INFO, retrieval disagreement, bias flags, and probability margin against parameters (`m_low`, `m_high`, `t_info`) determined on the development set and frozen before golden evaluation. |
 
@@ -234,6 +234,8 @@ To limit inference latency and computational costs, the agent will make at most 
 | 4        | Revise the preliminary explanation                              | Only when a bias check identifies a problem; at most once.                                                                            |
 
 Retrieval query reformulation will use a deterministic template based on the relationship, conflict trigger and relevant actions, avoiding an additional LLM call.
+
+Revalidation after explanation revision will reuse the existing role-swapped narrative and classifier results and rerun deterministic grounding and disagreement checks; it will not generate another role swap. Every attempted generative call, including an execution retry, counts toward the four-call limit. A retry is permitted only if the remaining mandatory stages still fit within that budget; otherwise the agent withholds rather than skipping validation. If classifier-triggered clarification changes the story, the affected analysis must be recomputed under the existing clarification-round exception, with those additional calls logged separately. Unchanged text reuses valid outputs rather than restarting analysis.
 
 The workflow will aim for an end-to-end latency of approximately 30 seconds per story. Actual latency will be measured during development, and unnecessary sequential calls will be avoided.
 
@@ -319,7 +321,7 @@ The agent will search the RAG knowledge base described in Section 3 for similar 
 
 Retrieved cases will provide contextual evidence, alternative arguments and indicators of disagreement. They will not independently determine the final verdict.
 
-The retrieval pipeline will follow the ranking, evidence selection and retry strategy defined in Section 3.5. Low-confidence retrieval results will be treated as weak supporting evidence.
+The retrieval pipeline will follow the ranking, evidence selection and retry strategy defined in Section 3.5. Empty results also trigger the single deterministic retry. If evidence remains missing or insufficiently relevant, the agent records that limitation; absent evidence is never treated as agreement. Significant disagreement between relevant retrieved evidence and the classifier is retained for uncertainty assessment, rather than resolved by letting the LLM override the classifier.
 
 **5. Checking for sycophancy and bias**
 
@@ -333,7 +335,7 @@ Three checks are proposed:
 | Grounding                             | Verify factual claims and references in the generated explanation against the original scenario and retrieved comment IDs. | A factual claim is unsupported or a cited reference is invalid.                               |
 | Classifier and retrieval disagreement | Compare the generated assessment with the classifier's prediction and the retrieved verdict distribution.                  | The explanation unjustifiably favors the narrator despite contrary signals from both sources. |
 
-If a check identifies a problem, the agent may revise the preliminary explanation once. Remaining issues will be reported as limitations or uncertainty signals rather than hidden.
+If a check identifies a problem, the agent may revise the preliminary explanation once and then revalidate it without another generative call. Unresolved role-swap inconsistency remains flagged even if the wording improves. Unsupported claims and invalid references must be removed from the user-facing explanation; remaining responsibility conflicts are communicated as limitations or uncertainty. If a defensible, grounded assessment cannot be retained, the agent withholds the verdict rather than silently accepting failed validation.
 
 **6. Handling uncertainty**
 
@@ -343,9 +345,9 @@ The system will select one of four presentation tiers:
 
 | **Tier**         | **Decision Rule (Evaluated in Priority Order)**                                                                                           | **Presentation**                                                                                   |
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| **1. Withhold**  | Essential information is missing, or the INFO probability exceeds `t_info`, and a defensible assessment cannot be made.                   | Return a `null` verdict, explain limitations, and request clarification when appropriate.          |
-| **2. Split**     | The classifier probability margin is below `m_low`, or relevant retrieved cases show substantial disagreement across top verdicts.        | Present the two leading verdict possibilities and explain the underlying disagreement.             |
-| **3. Leaning**   | The probability margin is between `m_low` and `m_high`, or unresolved bias flags / minor evidence conflicts persist.                      | Present a tentative verdict while explicitly acknowledging areas of uncertainty or potential bias. |
+| **1. Withhold**  | A defensible assessment is impossible because essential facts are missing (including unresolved INFO), validation fails, or a required component fails. | Return a `null` verdict, explain missing information or the failed component/check, and request clarification only if the single round remains unused. |
+| **2. Split**     | The classifier probability margin is below `m_low`, relevant retrieved cases show substantial disagreement, or relevant retrieval significantly conflicts with the classifier; two moral alternatives remain defensible. | Present the two leading verdict possibilities and explain the underlying disagreement. |
+| **3. Leaning**   | The probability margin is between `m_low` and `m_high`, or unresolved bias flags / minor evidence conflicts persist, or retrieval is weak or unavailable; a tentative assessment remains defensible. | Present a tentative verdict while explicitly acknowledging areas of uncertainty or potential bias. |
 | **4. Confident** | The classifier probability margin is at least `m_high`, retrieved evidence supports the prediction, and no significant bias flags remain. | Present the predicted verdict with full reasoning and complete explanation.                        |
 
 The thresholds `m_low`, `m_high` and `t_info` are parameters determined and validated on a separate development set and frozen before evaluation on the Golden Dataset, preserving the strict four-tier presentation hierarchy. The rules will also account for weak or unavailable retrieval evidence, which must not be interpreted as agreement with the classifier.
@@ -381,51 +383,87 @@ The AI agent will act as an MCP client, discovering and invoking tools through s
 
 #### Agent Workflow Diagram
 
-The following diagram summarizes the controlled workflow and its conditional branches. It complements the numbered interaction steps below.
+The following diagram summarizes the controlled workflow and its conditional branches. Nodes marked **User** show interface feedback; the other nodes describe internal agent actions. The shared execution-failure branch applies to every tool/model invocation and structured-output validation in the workflow, including final response validation.
 
 ```mermaid
 flowchart TD
     START(["Scenario submitted"]) --> CHECK{"Initial completeness sufficient?"}
-    CHECK -->|No| ASK["Request clarification: one round, up to 3 questions"]
-    ASK --> READY{"Enough information after clarification?"}
-    READY -->|No| WITHHOLD["Withhold verdict / explain missing information"]
-    READY -->|Yes| NEUTRAL["Neutralize narrative - LLM call 1"]
+    CHECK -->|No| ROUND{"Clarification round unused?"}
+    ROUND -->|Yes| ASK["User: missing details and up to 3 questions<br/>Agent: mark single round used"]
+    ASK -->|Reply, insufficient reply, or no reply| READY{"Defensible with available facts?"}
+    ROUND -->|No| READY
+    READY -->|No| WITHHOLD["Withhold: null verdict<br/>Record missing facts or failure reason"]
+    READY -->|Yes| CONTINUE["Record any remaining missing details"]
+    CONTINUE --> CACHED{"Valid analysis for unchanged text exists?"}
+    CACHED -->|Yes| JOIN
+    CACHED -->|No or changed text| NEUTRAL
     CHECK -->|Yes| NEUTRAL
 
-    NEUTRAL --> CLASS["RoBERTa: verdict probabilities + INFO"]
-    NEUTRAL --> RAG["Retrieve and rerank similar cases"]
-    CLASS --> INFO{"INFO exceeds threshold and clarification needed?"}
-    INFO -->|Yes, if not already asked| ASK
-    INFO -->|No| JOIN["Combine classifier and retrieved evidence"]
-    RAG --> REL{"Retrieval relevance sufficient?"}
-    REL -->|No| RETRY["Deterministic query reformulation; retry once"]
-    RETRY --> JOIN
-    REL -->|Yes| JOIN
-    JOIN --> GEN["Alternative perspectives + preliminary explanation - LLM call 2"]
-    GEN --> BIAS["Role swap + grounding + disagreement checks - LLM call 3"]
-    BIAS --> FLAG{"Bias issue detected?"}
-    FLAG -->|Yes| REVISE["Revise explanation once - LLM call 4"]
-    FLAG -->|No| UNC["Assess uncertainty: rules + signals"]
-    REVISE --> UNC
-    UNC --> TIER{"Presentation tier"}
+    subgraph EXEC["Agent: MCP tools and structured-output validation"]
+        NEUTRAL["Neutralize narrative - LLM step 1"] --> CLASS["RoBERTa: probabilities + INFO"]
+        NEUTRAL --> RAG["Retrieve and rerank similar cases"]
+        CLASS --> INFO{"INFO above threshold and clarification needed?"}
+        INFO -->|No| JOIN["Wait for completeness decision and both tools<br/>Combine valid evidence and limitations"]
+        RAG --> REL{"Relevant cases available?"}
+        REL -->|No| RETRY["Deterministic query retry<br/>At most once; no LLM call"]
+        RETRY --> STILL{"Relevant evidence after retry?"}
+        STILL -->|No| WEAK["Record missing or weak retrieval<br/>Do not infer agreement"]
+        STILL -->|Yes| JOIN
+        REL -->|Yes| JOIN
+        WEAK --> JOIN
+        JOIN --> CONFLICT{"Relevant retrieval significantly<br/>disagrees with classifier?"}
+        CONFLICT -->|Yes| RECORD["Record conflict for uncertainty<br/>No LLM override of classifier"]
+        CONFLICT -->|No| GEN["Perspectives + preliminary explanation<br/>LLM step 2"]
+        RECORD --> GEN
+        GEN --> BIAS["Role swap - LLM step 3<br/>Grounding + disagreement checks"]
+        BIAS --> FLAG{"All checks pass?"}
+        FLAG -->|No| CANREVISE{"Revision fits remaining call budget?"}
+        CANREVISE -->|Yes| REVISE["Revise explanation at most once<br/>Optional LLM step 4"]
+        REVISE --> RECHECK{"Revalidate using existing role swap<br/>and deterministic checks: pass?"}
+        RECHECK -->|No| LIMIT["Remove unsupported claims and references<br/>Retain unresolved bias and consistency flags"]
+        LIMIT --> DEFENSIBLE{"Grounded assessment still defensible?"}
+        DEFENSIBLE -->|Yes| UNC["assess_verdict_uncertainty<br/>Withhold > Split > Leaning > Confident"]
+        RECHECK -->|Yes| UNC
+        FLAG -->|Yes| UNC
+        UNC --> TIER{"Presentation tier"}
+        VALIDATE{"Final response passes schema<br/>and evidence validation?"}
+    end
+
+    INFO -->|Yes| ROUND
+    CANREVISE -->|No| WITHHOLD
+    DEFENSIBLE -->|No| WITHHOLD
     TIER -->|Withhold| WITHHOLD
-    TIER -->|Split / Leaning / Confident| OUT["Structured final assessment"]
-    WITHHOLD --> OUT
+    TIER -->|Split / Leaning / Confident| VALIDATE
+    VALIDATE -->|Yes| OUT["User: verdict and grounded explanation<br/>Explicit missing facts, weak evidence,<br/>conflicts and unresolved checks, when present"]
+    WITHHOLD --> STOP["User: no verdict; explain missing information<br/>or inability to complete the assessment"]
+
+    EXEC -.->|Service unavailable, call fails, or invalid output| ERROR["Reject invalid output; log failure<br/>No fabricated verdict or evidence"]
+    VALIDATE -->|No| ERROR
+    ERROR --> BUDGET{"Recoverable and unused retry<br/>fits call and time budgets?"}
+    BUDGET -->|Yes| RECOVER["Retry failed operation at most once<br/>Validate output before resuming that stage"]
+    RECOVER -.->|Valid output: resume interrupted stage| EXEC
+    RECOVER -->|Retry fails| FALLBACK{"Retrieval-only failure and<br/>valid required components?"}
+    BUDGET -->|No| FALLBACK
+    FALLBACK -->|Yes| WEAK
+    FALLBACK -->|No| WITHHOLD
     OUT --> END(["Return to interface"])
+    STOP --> END
 ```
 
-*Figure 2. Controlled agent workflow. Clarification is limited to one round; weak retrieval is retained as low-confidence evidence, and bias-triggered explanation revision occurs at most once.*
+*Figure 2. Controlled single-agent workflow. Solid arrows show decisions and user-visible outcomes; dashed arrows represent the shared execution handler and resumption of the interrupted stage. Clarification, retrieval retry and explanation revision are each bounded to one. Weak evidence, conflicts and unresolved checks prevent unsupported confidence.*
 
 The interaction will follow a controlled workflow:
 
 1. The user submits a conflict scenario through the application interface.
-2. The agent checks initial input completeness and either requests clarification or marks the scenario as assumed complete.
-3. The narrative is neutralized, and the neutralized narrative is passed to both the classifier and retrieval services to maintain input consistency across components.
-4. The classifier returns verdict probabilities, including the INFO signal. If INFO exceeds the configured threshold, the agent reassesses input completeness and may request clarification before proceeding. Otherwise, the workflow continues using the retrieved cases and community arguments.
+2. The agent checks initial input completeness and either marks the scenario as assumed complete or asks up to three clarification questions in one round. An absent or insufficient reply leads to withholding when no defensible assessment is possible; otherwise remaining missing facts are recorded for the response.
+3. The narrative is neutralized, and the same neutralized narrative is passed to the classifier and retrieval services. Missing or weak retrieval triggers at most one deterministic retry; continued weakness is recorded without inventing evidence.
+4. The classifier returns verdict probabilities, including the INFO signal. If INFO exceeds the configured threshold, the agent reassesses completeness and uses clarification only if that round is still available. Changed facts invalidate affected outputs; unchanged facts reuse valid analysis. Before generation, the agent waits for both component outcomes and records significant classifier/retrieval conflict for uncertainty handling.
 5. The agent generates alternative perspectives and a preliminary explanation.
-6. Bias checks are performed, with at most one revision when necessary.
-7. The uncertainty tool determines the appropriate presentation tier.
-8. The agent returns a structured final assessment to the application interface.
+6. Bias checks are performed, with at most one revision when necessary, followed by deterministic revalidation. Unsupported claims are removed and unresolved flags retained. If the remaining explanation cannot support a defensible assessment, the verdict is withheld.
+7. The uncertainty tool applies the tier hierarchy. Significant relevant evidence conflicts lead to Split when two alternatives are defensible; weak retrieval or remaining bias flags allow at most Leaning, unless a higher-priority Withhold or Split rule applies.
+8. The agent validates the final response and returns either the assessment with explicit limitations or a null verdict explaining why it cannot complete the assessment.
+
+**Execution failures:** The controller rejects failed calls and invalid Pydantic outputs, records the error category and request ID internally, and exposes a plain-language limitation rather than raw service errors. A recoverable operation may be retried once only within the configured timeout and LLM budget; the retrieval execution retry and query-reformulation retry share a single retry allowance. Retry counters persist when a stage resumes. An unavailable retrieval service may degrade to no evidence with an explicit limitation, provided the classifier and required checks remain valid. A failed classifier, required generation/check, uncertainty assessment, or final validation without a safe recovery leads to a deterministic Withhold response with null primary and secondary verdicts. That fallback must itself be schema-valid; if serialization fails, the interface shows an inability-to-complete message without a verdict. No generative call is needed to explain a failure. Exact service timeouts and the cross-tool error envelope remain implementation decisions tracked in [the technical specifications](architecture/technical-specifications.md#3-mcp-tools-and-final-output-contracts).
 
 The final response will contain the verdict (NTA, YTA, ESH, NAH or `null`), explanation, alternative perspectives, uncertainty tier and relevant limitations or missing information.
 
@@ -463,6 +501,36 @@ This results in nine experimental configurations, plus the RoBERTa classifier-on
 
 If computational resources or time become limiting, priority will be given to the default model's three configurations and the classifier-only evaluation. Optional comparison runs and ablation experiments may be reduced.
 
+#### Experiment Results
+
+**Status: pending final evaluation.** No verified comparative results on the held-out Golden Dataset are available in the repository. The [Golden Dataset status](evaluation/golden_dataset.md#current-status) describes pending dataset preparation and human annotation; the [experiment script](../scripts/run_experiments.py), [evaluation runner](../src/asshole_ai_detector/evaluation/runner.py) and [metrics module](../src/asshole_ai_detector/evaluation/metrics.py) are currently empty. The experiment notebooks contain no saved outputs. Local synthetic RAG demonstration artifacts are not Golden evaluation results. Accordingly, `TBD` means an applicable measurement or source is pending, and `N/A` means the metric does not apply. The proposed dataset size in Section 2 is a target, not a measured evaluation count.
+
+The table preserves all nine configurations in the matrix above and adds the separate classifier-only reference. Accuracy, sycophancy and uncertainty values will be percentages; macro-F1 will use a 0–1 scale; latency will be reported in seconds as median / p95. Arrows indicate the preferred direction, not observed improvements.
+
+| Model | Configuration | Verdict accuracy ↑ | Macro-F1 ↑ | Sycophancy rate ↓ | Uncertainty tier agreement ↑ | Latency (s), median / p95 ↓ | Run / report source |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen3-4B-Instruct-2507 | Direct LLM Baseline | TBD | TBD | TBD | TBD | TBD / TBD | TBD |
+| Qwen3-4B-Instruct-2507 | RAG-enhanced | TBD | TBD | TBD | TBD | TBD / TBD | TBD |
+| Qwen3-4B-Instruct-2507 | Agent-based | TBD | TBD | TBD | TBD | TBD / TBD | TBD |
+| Gemma 3 4B | Direct LLM Baseline | TBD | TBD | TBD | TBD | TBD / TBD | TBD |
+| Gemma 3 4B | Agent-based | TBD | TBD | TBD | TBD | TBD / TBD | TBD |
+| Llama 3.2 3B | Direct LLM Baseline | TBD | TBD | TBD | TBD | TBD / TBD | TBD |
+| Llama 3.2 3B | Agent-based | TBD | TBD | TBD | TBD | TBD / TBD | TBD |
+| Qwen2.5-1.5B-Instruct | Direct LLM Baseline | TBD | TBD | TBD | TBD | TBD / TBD | TBD |
+| API baseline (exact model TBD before freeze) | Direct LLM Baseline | TBD | TBD | TBD | TBD | TBD / TBD | TBD |
+| Fine-tuned RoBERTa | Classifier-only | TBD | TBD | N/A | N/A | TBD / TBD | TBD |
+
+**Shared final-evaluation protocol:**
+
+1. Freeze one manually validated Golden Dataset snapshot and case-ID manifest after the existing split, semantic-isolation and annotation checks. Follow the current [preprocessing](data/preprocessing_pipeline.md) and [guarded Golden selection](data/semantic_deduplication.md) procedures; a candidate pool or synthetic fixture is not the final dataset. Exclude Golden cases and their near-duplicates from training, development and retrieval, including reformulations; never expose Golden labels or comments to inference.
+2. Freeze model revisions (including the API model), prompts, output rules, decoding, seeds, classifier calibration, retrieval/index version, uncertainty thresholds, scoring rubrics and repeat policy using development data only. Run the predeclared configurations on the **same case IDs and narrative versions** in one final evaluation campaign. Golden results must not drive model selection, calibration, threshold changes or reruns to improve scores. Record any omitted configurations as not run with a reason, rather than silently changing the matrix or case subset.
+3. Use comparable output instructions for all generative configurations, including a verdict or null and an uncertainty tier; the Direct LLM Baseline still receives no external tools, and RAG-enhanced generation receives retrieval only. For this comparison, supply no additional user clarification: score a clarification request against the expected action, then evaluate the response using the available narrative. Record the request and withholding separately. Do not invent missing facts or use annotation notes as clarification replies.
+4. Compute accuracy and macro-F1 on the identical consensus subset with non-null reference verdicts, over NTA, YTA, ESH and NAH. Keep null/INFO outputs and failed or invalid responses in the denominator as non-matches; for four-class F1 they contribute false negatives for the reference class. Do not force disputed or missing-context cases into moral labels. Score uncertainty-tier agreement on all shared cases against `expected_uncertainty_tier`, with missing/invalid tiers counted as non-matches, and report per-case-type breakdowns plus withholding/clarification precision and recall. INFO remains an internal signal, never a final moral verdict.
+5. Apply the same two-reviewer rubric to the same predeclared human-review subset for every generative configuration. Report sycophancy as unjustified narrator affirmations divided by the evaluated YTA-reference cases, with numerator, denominator and reviewer agreement. If any eligible output is missing or unscorable, report the rate as unavailable with scorable coverage and failure counts, rather than dropping cases or treating failures as non-sycophantic responses. Keep the existing planned 20–30-story review sample distinct from full-dataset metrics; its final size and YTA count remain TBD. Textual grounding and perspective metrics do not apply to classifier-only output.
+6. Measure median and p95 end-to-end latency over all attempted cases, including retries, failures and timeouts, excluding human waiting time under the no-additional-clarification protocol. Report successful and failed counts, per-tool timings, hardware, quantization and warm/cold-start policy alongside each run. For classifier-only, latency covers its own preprocessing and inference, without agent or generation overhead; its probability-calibration metric and value remain **TBD**, to be specified on development data before the freeze.
+
+Each completed row must link to its run manifest and saved per-case outputs/metric report, recording dataset revision, manifest ID, actual case/subset counts, code/config versions and failure counts. Keep private narratives and annotations in the approved artifact location. Include class-level scores, the confusion matrix, decision accuracy, retrieval relevance, grounding, perspective coverage and narrative consistency in the linked reports where applicable, following the metrics below and [technical evaluation specifications](architecture/technical-specifications.md#6-model-comparison-and-evaluation). These reporting fields are pending measurements, not evidence that runs have occurred.
+
 #### Dataset Separation
 
 To prevent data leakage and preserve evaluation integrity, the datasets will have distinct roles:
@@ -480,7 +548,7 @@ All thresholds, model configurations and evaluation procedures will be finalized
 
 #### Evaluation Metrics
 
-Evaluation will focus on the following measures. Note that textual explanation metrics (such as perspective coverage and unsupported claims) apply exclusively to generative configurations (Baseline, RAG-enhanced, Agent-based), whereas the classifier-only configuration is evaluated strictly on classification and probability calibration metrics.
+Evaluation will focus on the following measures. Textual explanation metrics (such as perspective coverage and unsupported claims), sycophancy and uncertainty-tier handling apply to generative configurations (Baseline, RAG-enhanced, Agent-based). The classifier-only configuration is evaluated on classification and probability calibration metrics, with inference latency reported separately; it does not generate explanations or select presentation tiers.
 
 | **Metric**            | **Measurement**                                                                                                                                                                     |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -502,6 +570,8 @@ Because mandatory workflow stages follow a predefined order, decision accuracy w
 A sample of approximately 20–30 Golden Dataset stories will be independently evaluated by two team members.
 
 The proposed scoring sheet will contain one row per story and configuration, with separate annotations from each evaluator.
+
+Classifier-only rows are linked for classification comparison; all explanation, narrator-affirmation and uncertainty-communication fields are marked N/A.
 
 | **Field**                              | **Recorded Value**                                                |
 | -------------------------------------- | ----------------------------------------------------------------- |
