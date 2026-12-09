@@ -30,6 +30,7 @@ data = [
     "datasets>=5.2.0",
 ]
 dev = [
+    { include-group = "mcp" },
     "pytest>=9.2.0",
     "ruff>=0.17.5",
 ]
@@ -39,6 +40,9 @@ index = [
 llm = [
     "torch>=2.2",
     "transformers>=5.24.1",
+]
+mcp = [
+    "mcp>=2.3,<3",
 ]
 rag = [
     "sentence-transformers>=6.3.0",
