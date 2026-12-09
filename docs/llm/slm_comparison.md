@@ -32,23 +32,28 @@ The Golden Dataset was excluded from model comparison and selection.
 
 ## Results
 
-| Metric | Qwen3-4B | Qwen2.5-1.5B |
-|---|---:|---:|
-| Total stories | 100 | 100 |
-| Valid responses | 100 | 98 |
-| Valid response rate | 100% | 98% |
-| Invalid responses | 0 | 2 |
+| Metric |       Qwen3-4B |   Qwen2.5-1.5B |
+|---|---------------:|---------------:|
+| Total stories |            100 |            100 |
+| Valid responses |            100 |             98 |
+| Valid response rate |           100% |            98% |
+| Invalid responses |              0 |              2 |
 | Consensus agreement | 18/80 (22.50%) | 21/78 (26.92%) |
-| 4-class Macro-F1 (model-specific valid consensus cases) | _from `comparison.json`_ | _from `comparison.json`_ |
-| 4-class Macro-F1 (paired, 78 common valid consensus cases) | _from `comparison.json`_ | _from `comparison.json`_ |
+| 4-class Macro-F1 (model-specific valid consensus cases) |         0.1567 |         0.1269 |
+| 4-class Macro-F1 (paired, 78 common valid consensus cases) |         0.1612 |         0.1269 |
 | Paired agreement (78 valid consensus cases) | 18/78 (23.08%) | 21/78 (26.92%) |
-| Median latency | 7.119 s | 2.452 s |
-| P95 latency | 9.172 s | 3.525 s |
-| Malformed-output retries | 0 | 2 |
+| Median latency |        7.753 s |        2.547 s |
+| P95 latency |       10.018 s |        3.772 s |
+| Malformed-output retries |              0 |              2 |
 
-Qwen2.5-1.5B achieved approximately 2.90 times lower median latency than Qwen3-4B.
+Qwen2.5-1.5B achieved approximately 3.04x lower median inference time
+than Qwen3-4B.
 
-However, its higher agreement is not sufficient evidence of better judgment quality, because its predictions are extremely concentrated in one class.
+However, Qwen3-4B achieved higher four-class Macro-F1 (0.1567 vs. 0.1269), indicating better performance across verdict classes despite its lower raw consensus agreement.
+
+On the 78 common valid consensus cases, Qwen3-4B achieved a paired Macro-F1 of 0.1612, compared with 0.1269 for Qwen2.5-1.5B.
+
+Qwen2.5-1.5B predicted YTA in 96 of its 98 valid responses, demonstrating an extreme class bias. Its slightly higher agreement does not establish better overall judgment quality.
 
 Macro-F1 (Milestone 2 Section 4.5) is the mean of the per-class F1 scores over NTA, YTA, ESH and NAH. A class
 that appears in the references but is never predicted scores 0, so collapsing onto one class is penalised even
@@ -157,19 +162,25 @@ The small observed advantage of the comparator on paired consensus cases (21/78 
 - The model comparison does not establish sycophancy rates.
 - Only two of the planned comparison models were run. Deferred from Milestone 2 Section 5: Gemma 3 4B,
   Llama 3.2 3B and the external API baseline (Gemini Flash or GPT-4o-mini, fixed before final evaluation).
-- Latencies are for one direct call per story. The planned agent workflow makes several calls per story within an
-  end-to-end budget of about 30 s (Milestone 2 Sections 4.1 and 5). At the measured median (7.12 s for
-  Qwen3-4B, 2.45 s for Qwen2.5-1.5B) that allows roughly four sequential Qwen3-4B calls, or about twelve
-  Qwen2.5-1.5B calls, before retrieval (a few seconds) and other overhead; at the p95 (9.17 s) only about three
-  Qwen3-4B calls fit. Prompts in the agent workflow are longer than the direct baseline's, so per-call latency is
-  likely to be higher; the pipeline timing check on about 20 stories per model (Section 5) decides this.
+- Latencies represent a single direct model call per story, not the
+  complete agent pipeline. The measured median latency was 7.753 s
+  for Qwen3-4B and 2.547 s for Qwen2.5-1.5B. The corresponding
+  P95 latencies were 10.018 s and 3.772 s.
+- Under a theoretical 30-second budget, approximately three sequential
+  Qwen3-4B calls or eleven Qwen2.5-1.5B calls could fit at median
+  latency, excluding retrieval and other processing overhead.
+  At Qwen3-4B's P95 latency, only two complete calls fit.
+- These estimates do not represent actual end-to-end agent latency.
+  Longer prompts, retrieval and other processing may increase
+  execution time. Full pipeline timing remains deferred to Week 10.
 - No Golden Dataset examples were used.
 - Full model selection and broader evaluation are deferred.
 
 ## Next Steps
 
 - Conduct human review of YTA-reference responses.
-- Confirm all runtime metadata and exact pinned model revisions.
+- Preserve the private run artifacts and verify their availability
+  for future reproducibility checks.
 - Run the deferred comparison models with the same harness: Gemma 3 4B, Llama 3.2 3B and the external API
   baseline (Milestone 2 Section 5).
 - Time a rough multi-call pipeline on about 20 stories per model against the ~30 s budget (Section 5).
@@ -185,22 +196,40 @@ recorded here.
 | Item | Qwen3-4B (baseline) | Qwen2.5-1.5B (comparator) |
 | --- | --- | --- |
 | Model ID | `Qwen/Qwen3-4B-Instruct-2507` | `Qwen/Qwen2.5-1.5B-Instruct` |
-| Pinned revision (40 characters) | `cdbee75f17c01a7cc42f958dc650907174af0554` | _TODO: from the comparator's `run_config.json`_ |
-| Run date / GPU | _TODO_ | _TODO_ |
-| Python / torch / transformers | _TODO_ | _TODO_ |
+| Pinned revision  | `cdbee75f17c01a7cc42f958dc650907174af0554` | `775b11afaf83e0dc75bd5abaf90133e47b3ec082` |
+| Run date | 2026-12-09 | 2026-12-09 |
+| GPU | NVIDIA Tesla T4 | NVIDIA Tesla T4 |
+| Device | CUDA | CUDA |
+| Python | 3.13.16 | 3.13.16 |
+| PyTorch | 2.14.1+cu130 | 2.14.1+cu130 |
+| Transformers | 5.24.1 | 5.24.1 |
+| Precision | float16 | float16 |
+| Quantization | none | none |
+| Decoding | Greedy | Greedy |
+| Seed | 42 | 42 |
+| Max new tokens | 512 | 512 |
 
-Commands (fill in the exact folders used):
+Commands used for the Google Colab experiments:
 
 ```sh
-uv sync --group llm
-# Baseline (LLM-01 defaults from configs/default.yaml)
-uv run python scripts/run_llm_baseline.py --prepared-dir <DATA-05 export> --output-dir <baseline run dir>
+# Baseline
+python scripts/run_llm_baseline.py \
+  --prepared-dir artifacts/data-combined-v2 \
+  --output-dir /content/drive/MyDrive/AITA_LLM02/qwen3-4b
+
 # Comparator
-uv run python scripts/run_llm_baseline.py --prepared-dir <DATA-05 export> --output-dir <comparator run dir> \
-    --model Qwen/Qwen2.5-1.5B-Instruct --revision <40-character revision>
-# Comparison (refuses to overwrite an existing output folder)
-uv run python scripts/compare_llm_runs.py --baseline-dir <baseline run dir> \
-    --comparator-dir <comparator run dir> --output-dir <new comparison dir>
+python scripts/run_llm_baseline.py \
+  --prepared-dir artifacts/data-combined-v2 \
+  --output-dir /content/drive/MyDrive/AITA_LLM02/qwen25-15b \
+  --model Qwen/Qwen2.5-1.5B-Instruct \
+  --revision 775b11afaf83e0dc75bd5abaf90133e47b3ec082
+
+# Comparison
+python scripts/compare_llm_runs.py \
+  --baseline-dir /content/drive/MyDrive/AITA_LLM02/qwen3-4b \
+  --comparator-dir /content/drive/MyDrive/AITA_LLM02/qwen25-15b \
+  --output-dir /content/drive/MyDrive/AITA_LLM02/comparison-v2
+
 ```
 
 `compare_llm_runs.py` requires both runs to share the prompt version and fingerprint, and by default also checks
