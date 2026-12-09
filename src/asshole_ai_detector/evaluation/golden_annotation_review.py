@@ -2,6 +2,10 @@
 
 Workflow for one batch (see docs/evaluation/golden_dataset.md, "Annotation batches"):
 
+0. Candidates come only from the RAG-04 guarded selection
+   (``scripts/select_semantic_golden.py``) with a verified
+   ``semantic_selection_audit.json``; ``check_assignments_against_audit`` checks
+   the private assignment map against it before narratives are handed out.
 1. The coordinator issues blinded assignments (``export_blinded_assignments``) and
    writes a ``BatchPlan`` naming the two reviewers of each assignment, in a fixed
    order.
@@ -31,6 +35,7 @@ from typing import Any, Literal, Self
 
 from pydantic import Field, field_validator, model_validator
 
+from asshole_ai_detector.data.semantic_provenance import fingerprint
 from asshole_ai_detector.evaluation.golden_annotation_prep import AnnotationSource
 from asshole_ai_detector.evaluation.golden_selection import (
     TARGET_COUNTS,
@@ -102,6 +107,37 @@ class ReviewerFile(ContractModel):
         if any(submission.reviewer != self.reviewer for submission in self.submissions):
             raise ValueError("Every submission must name the file's reviewer")
         return self
+
+
+# Guarded selection (RAG-04) --------------------------------------------------
+
+
+def check_assignments_against_audit(
+    assignment_to_case: dict[str, str], audit: dict[str, Any]
+) -> None:
+    """Refuse a batch whose cases are not in the guarded Golden selection.
+
+    ``audit`` is the ``semantic_selection_audit.json`` written by
+    ``scripts/select_semantic_golden.py``. Its checksum is recomputed, and every
+    case in the private assignment map must be one of its ``selected_ids`` and
+    none of its ``excluded_ids`` (historical development cases and their semantic
+    group survivors). Run this before handing out narratives. For the full check
+    against the final export, also use ``semantic_provenance.verify_semantic_audit``.
+    """
+    body = {key: value for key, value in audit.items() if key != "audit_id"}
+    if audit.get("audit_id") != fingerprint(body):
+        raise ValueError("Semantic selection audit checksum mismatch")
+    cases = list(assignment_to_case.values())
+    if len(cases) != len(set(cases)):
+        raise ValueError("A case is assigned more than once")
+    excluded = set(cases) & set(audit["excluded_ids"])
+    if excluded:
+        raise ValueError(f"{len(excluded)} assigned case(s) are excluded by the audit")
+    unselected = set(cases) - set(audit["selected_ids"])
+    if unselected:
+        raise ValueError(
+            f"{len(unselected)} assigned case(s) are not in the guarded selection"
+        )
 
 
 # Batch plan ------------------------------------------------------------------

@@ -333,9 +333,20 @@ Every verdict and field comes from a human reviewer; the module only checks,
 stores and counts them. Keep all files below in `artifacts/annotations/`
 (ignored by Git) or other restricted storage.
 
+**Prerequisite: guarded Golden selection (RAG-04).** Plain EVAL-01 selection on
+a `--semantic-dedup` export can leak historical development-tuning cases into
+Golden, because repartitioning does not make inspected development stories
+held out again. Annotation candidates must therefore come from
+`scripts/select_semantic_golden.py` with a `--tuning-dir` for **every** earlier
+development export (see `docs/data/semantic_deduplication.md`), and its
+`semantic_selection_audit.json` must verify against the final export
+(`semantic_provenance.verify_semantic_audit`) before `export_blinded_assignments`
+is called.
+
 | Step | Who | Tool | Output (private) |
 |---|---|---|---|
-| 1. Issue narratives | Coordinator | `export_blinded_assignments` | assignment file + private assignment-to-case map |
+| 0. Guarded selection | Coordinator | `scripts/select_semantic_golden.py --data-dir ... --tuning-dir ...` (repeat `--tuning-dir`), then `verify_semantic_audit` | `golden_candidates.json` + verified `semantic_selection_audit.json` |
+| 1. Issue narratives | Coordinator | `export_blinded_assignments` on the guarded selection, then `check_assignments_against_audit(assignment_to_case, audit)` | assignment file + private assignment-to-case map |
 | 2. Assign two reviewers per case, fixed order | Coordinator | `BatchPlan(batch_id, {assignment_id: (first, second)})`, saved with `to_dict()` | batch plan |
 | 3. Hand out answer files | Coordinator | `export_review_template(plan, reviewer, path)` | one empty file per reviewer |
 | 4. Annotate privately | Each reviewer | edit their own file only | filled reviewer file |
@@ -390,8 +401,15 @@ and covered by synthetic tests. A preliminary real-data run with the
 combined-stratified DATA-04 export selected 180 candidates with zero validation
 errors; the automatically selectable categories filled their quotas.
 
-The final dataset still requires 20 human-nominated missing-context cases,
-verified semantic isolation from RAG-04, independent annotations, adjudication,
+RAG-04 (#36) is merged: final candidates must now come from the guarded
+semantic selection (`scripts/select_semantic_golden.py`) with a verified
+`semantic_selection_audit.json`; the preliminary 180-candidate run predates it
+and is not used for annotation. The EVAL-02 annotation tooling (independent
+reviewer files, locking, per-reviewer-pair agreement and progress reports) is
+implemented and covered by synthetic tests.
+
+The final dataset still requires the guarded real-data selection,
+20 human-nominated missing-context cases, independent annotations, adjudication,
 final quota and source checks, and a dataset freeze.
 
 ## References

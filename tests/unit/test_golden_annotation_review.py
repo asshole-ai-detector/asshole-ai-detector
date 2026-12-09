@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from asshole_ai_detector.data.aita_adapter import row_to_normalized
+from asshole_ai_detector.data.semantic_provenance import fingerprint
 from asshole_ai_detector.evaluation.golden_annotation_prep import (
     AnnotationSource,
     validate_completed_annotation,
@@ -18,6 +19,7 @@ from asshole_ai_detector.evaluation.golden_annotation_review import (
     build_golden_record,
     build_golden_record_for_assignment,
     build_progress_report,
+    check_assignments_against_audit,
     cohens_kappa,
     compute_agreement,
     export_review_template,
@@ -454,3 +456,39 @@ def test_progress_report_rejects_double_counting_and_bad_maps():
         build_progress_report(PLAN, [], [completed("case1")] * 2, mapping)
     with pytest.raises(ValueError, match="different assignments"):
         build_progress_report(PLAN, [], [], {"a1": "case1"})
+
+
+# Guarded selection audit (RAG-04) ----------------------------------------------
+
+
+def audit(selected=("case1", "case2", "case3"), excluded=("dev1",)):
+    body = {
+        "manifest_id": "m",
+        "selected_ids": sorted(selected),
+        "excluded_ids": sorted(excluded),
+    }
+    return {**body, "audit_id": fingerprint(body)}
+
+
+def test_assignments_from_the_guarded_selection_pass():
+    check_assignments_against_audit({"a1": "case1", "a2": "case3"}, audit())
+
+
+@pytest.mark.parametrize(
+    ("mapping", "message"),
+    [
+        ({"a1": "dev1"}, "excluded"),
+        ({"a1": "case9"}, "not in the guarded selection"),
+        ({"a1": "case1", "a2": "case1"}, "more than once"),
+    ],
+)
+def test_assignments_outside_the_guarded_selection_are_refused(mapping, message):
+    with pytest.raises(ValueError, match=message):
+        check_assignments_against_audit(mapping, audit())
+
+
+def test_edited_audit_is_refused():
+    tampered = audit()
+    tampered["selected_ids"] = [*tampered["selected_ids"], "dev1"]
+    with pytest.raises(ValueError, match="checksum"):
+        check_assignments_against_audit({"a1": "dev1"}, tampered)
