@@ -84,3 +84,22 @@ uv run --group index python scripts/demo_index.py --rag03
 ```
 
 The integration fixture checks process persistence, exact set and payload equality, deterministic reuse, incompatible builds, damaged stores, interruption, and concurrent publication. The synthetic retrieval result exercises wiring and evidence lookup. Real AITA retrieval quality and semantic overlap require separate experiments.
+
+## RAG-04 evaluation-safe indexing
+
+A semantic DATA-05 rerun can move previously used development stories into the
+RAG candidate partition. For final evaluation, pass the verified RAG-04 Golden
+selection audit when building **and opening** an index:
+
+```bash
+uv run python scripts/build_index.py \
+  --prepared-dir artifacts/data-semantic \
+  --semantic-audit artifacts/golden-semantic/semantic_selection_audit.json
+```
+
+`build_index(..., semantic_audit=Path(...))` verifies the audit and its semantic
+output before selection, filters historical development stories and their
+semantic survivors, and binds `semantic_selection_audit_id` into the immutable
+index identity. `open_index(..., semantic_audit=Path(...))` requires that same
+binding. A **completed** semantic export requires the audit; only earlier
+exact-only (`not_run`) exports can be indexed without it for preliminary work.

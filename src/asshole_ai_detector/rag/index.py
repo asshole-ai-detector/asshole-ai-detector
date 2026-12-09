@@ -127,6 +127,7 @@ def _inputs(
     config: EmbeddingConfig,
     sampling: SamplingConfig,
     expected_source: tuple[str, str] | None,
+    semantic_audit: Path | None,
 ) -> _BuildInputs:
     prepared = load_prepared(prepared_dir, strict=True)
     splits, report = prepared.splits, prepared.report
@@ -149,7 +150,26 @@ def _inputs(
     if config.dimensions != DIMENSIONS:
         raise ValueError("RAG-03 requires 1024 embedding dimensions")
 
-    cases, counts = select_cases(splits.rag_candidates, sampling)
+    # Exact-only data can still power preliminary RAG-02 indexes, but a
+    # completed semantic export MUST use the guarded evaluation handoff.
+    if report["semantic_near_duplicate_scan"] == "completed" and semantic_audit is None:
+        raise ValueError(
+            "Completed semantic exports require a semantic audit before indexing"
+        )
+    eligible = splits.rag_candidates
+    guard = None
+    if semantic_audit is not None:
+        from asshole_ai_detector.data.semantic_index_guard import (
+            load_verified_index_guard,
+        )
+
+        guard = load_verified_index_guard(
+            semantic_audit, prepared=prepared, prepared_dir=prepared_dir
+        )
+        eligible = [
+            case for case in eligible if case.post_id not in guard.excluded_ids
+        ]
+    cases, counts = select_cases(eligible, sampling)
     selected_ids = {case.post_id for case in cases}
     excluded_overlap = selected_ids & (manifest.held_out_ids | manifest.development_ids)
     if excluded_overlap or not selected_ids <= manifest.retrieval_ids:
@@ -182,6 +202,9 @@ def _inputs(
         "sampling": {"policy": "disputed_first_seeded_v1", **asdict(sampling)},
         "cases_sha256": case_digest.hexdigest(),
     }
+    if guard is not None:
+        identity["purpose"] = "evaluation_guarded"
+        identity["semantic_selection_audit_id"] = guard.audit_id
     summary = {
         "indexed_cases": len(cases),
         "per_top_verdict": {
@@ -197,6 +220,14 @@ def _inputs(
         "upstream_semantic_scan": report["semantic_near_duplicate_scan"],
         "semantic_scan_performed_by_indexer": False,
     }
+    if guard is not None:
+        summary["semantic_selection_audit_id"] = guard.audit_id
+        summary["historical_development_excluded_from_retrieval"] = len(
+            guard.excluded_retrieval_ids
+        )
+        selected_ids = {case.post_id for case in cases}
+        if selected_ids & guard.excluded_ids:
+            raise ValueError("Historical development leaked into RAG-02 index")
     return _BuildInputs(cases, identity, summary)
 
 
@@ -464,9 +495,12 @@ def build_index(
     sampling: SamplingConfig = SamplingConfig(),
     load_embedder: Callable[[EmbeddingConfig], Embedder] = load_qwen3_embedder,
     expected_source: tuple[str, str] | None = None,
+    semantic_audit: Path | None = None,
 ) -> Path:
-    """Verify and reuse or atomically publish a complete generation. Return its path."""
-    inputs = _inputs(prepared_dir, embedding_config, sampling, expected_source)
+    """Publish an immutable index; supply semantic_audit for final evaluation."""
+    inputs = _inputs(
+        prepared_dir, embedding_config, sampling, expected_source, semantic_audit
+    )
     destination = index_root / inputs.build_id
     if destination.exists():
         try:
@@ -519,8 +553,11 @@ def open_index(
     embedding_config: EmbeddingConfig,
     sampling: SamplingConfig = SamplingConfig(),
     expected_source: tuple[str, str] | None = None,
+    semantic_audit: Path | None = None,
 ) -> Iterator[OpenedIndex]:
-    """Open only the generation matching the current verified export and query settings."""
-    inputs = _inputs(prepared_dir, embedding_config, sampling, expected_source)
+    """Open a matching generation; use the build-time audit for guarded indexes."""
+    inputs = _inputs(
+        prepared_dir, embedding_config, sampling, expected_source, semantic_audit
+    )
     with _verified(index_root / inputs.build_id, inputs) as opened:
         yield opened
