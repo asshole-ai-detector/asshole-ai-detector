@@ -39,6 +39,23 @@ def git_commit() -> str | None:
     return result.stdout.strip()
 
 
+def model_spec(
+    model: str | None, revision: str | None, options: dict
+) -> ModelSpec:
+    """Model from the CLI if given, else the configured LLM-01 default.
+
+    Uses ``is not None`` so an empty ``--model ""`` or ``--revision ""`` reaches
+    ``ModelSpec`` and is rejected, instead of silently falling back to the
+    default model's name or revision.
+    """
+    return ModelSpec(
+        name=model if model is not None else options["model"],
+        revision=revision if revision is not None else options["revision"],
+        dtype=options["dtype"],
+        quantization=options["quantization"],
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepared-dir", type=Path, required=True)
@@ -46,7 +63,13 @@ def main() -> None:
     parser.add_argument("--config", type=Path, default=Path("configs/default.yaml"))
     parser.add_argument("--per-label", type=int, default=None)
     parser.add_argument("--limit", type=int, default=None, help="Run only the first N")
+    parser.add_argument("--model",type=str,default=None,help="Optional comparator model ID")
+    parser.add_argument("--revision",type=str,default=None,help="Pinned 40-character model revision")
+
     args = parser.parse_args()
+
+    if (args.model is None) != (args.revision is None):
+        parser.error("--model and --revision must be supplied together")
 
     settings_file = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     options = settings_file["llm"]["direct_baseline"]
@@ -66,12 +89,7 @@ def main() -> None:
     if args.limit is not None:
         sample = sample[: args.limit]
 
-    spec = ModelSpec(
-        name=options["model"],
-        revision=options["revision"],
-        dtype=options["dtype"],
-        quantization=options["quantization"],
-    )
+    spec = model_spec(args.model, args.revision, options)
     settings = GenerationSettings(
         max_new_tokens=options["max_new_tokens"],
         do_sample=options["do_sample"],
@@ -90,7 +108,7 @@ def main() -> None:
         sample, client, settings, max_retries=options["max_retries"], on_record=progress
     )
     config = {
-        "issue": "LLM-01",
+        "issue": "LLM-02" if args.model is not None else "LLM-01",
         "configuration": "direct_baseline",
         "model": vars(spec),
         "generation": settings.to_dict(),
