@@ -326,6 +326,74 @@ categories and select replacements from the same held-out pool as needed.
 Passing these checks does not establish the independence or quality of human judgments.
 
 
+## Annotation batches (EVAL-02)
+
+`golden_annotation_review.py` tracks independent review, agreement and progress.
+Every verdict and field comes from a human reviewer; the module only checks,
+stores and counts them. Keep all files below in `artifacts/annotations/`
+(ignored by Git) or other restricted storage.
+
+**Prerequisite: guarded Golden selection (RAG-04).** Plain EVAL-01 selection on
+a `--semantic-dedup` export can leak historical development-tuning cases into
+Golden, because repartitioning does not make inspected development stories
+held out again. Annotation candidates must therefore come from
+`scripts/select_semantic_golden.py` with a `--tuning-dir` for **every** earlier
+development export (see `docs/data/semantic_deduplication.md`), and its
+`semantic_selection_audit.json` must verify against the final export
+(`semantic_provenance.verify_semantic_audit`) before `export_blinded_assignments`
+is called.
+
+| Step | Who | Tool | Output (private) |
+|---|---|---|---|
+| 0. Guarded selection | Coordinator | `scripts/select_semantic_golden.py --data-dir ... --tuning-dir ...` (repeat `--tuning-dir`), then `verify_semantic_audit` | `golden_candidates.json` + verified `semantic_selection_audit.json` |
+| 1. Issue narratives | Coordinator | `export_blinded_assignments` on the guarded selection, then `check_assignments_against_audit(assignment_to_case, audit)` | assignment file + private assignment-to-case map |
+| 2. Assign two reviewers per case, fixed order | Coordinator | `BatchPlan(batch_id, {assignment_id: (first, second)})`, saved with `to_dict()` | batch plan |
+| 3. Hand out answer files | Coordinator | `export_review_template(plan, reviewer, path)` | one empty file per reviewer |
+| 4. Annotate privately | Each reviewer | edit their own file only | filled reviewer file |
+| 5. Lock originals before comparing | Coordinator | `lock_submissions(files, lock_path)` | lock file with SHA-256 hashes |
+| 6. Agreement before discussion | Coordinator | `load_locked_submissions`, `pair_submissions`, `compute_agreement` | percentage agreement, Cohen's kappa, disagreement list |
+| 7. Resolve and finalize | Adjudicator | `build_golden_record_for_assignment` (case ID taken from the private map) + `validate_completed_annotation` (with `Adjudication` if the category changed) | final `GoldenAnnotation` records |
+| 8. Report | Coordinator | `build_progress_report` | batch and category progress |
+
+Rules enforced in code:
+
+- A reviewer file is valid only when every field is filled: verdict
+  (NTA/YTA/ESH/NAH/UNDETERMINED), at least one key fact, framing bias,
+  uncertainty tier, initial action and notes. An unfilled template fails.
+- Each assignment has exactly two different reviewers; answers from unassigned
+  reviewers, unknown assignments or other batches are refused.
+- A locked file that changes afterwards is refused, so the original answers stay
+  available for agreement analysis.
+- Kappa uses the original verdicts, with UNDETERMINED as its own label. Cohen's
+  kappa assumes the same two raters, so it is computed per reviewer pair
+  (answers aligned by reviewer name, so order inside a pair does not matter).
+  The batch-level kappa is reported only when one reviewer pair did the whole
+  batch; otherwise see the per-pair values. Percentage agreement is always
+  reported for the whole batch. Kappa is undefined (with a note) when both
+  reviewers used one identical label.
+- Final records take `annotator_verdicts` from the locked submissions and the
+  narrative and community votes (including INFO) from the pinned source.
+- Each case counts once, under one final category, so missing-context cases are
+  never counted under a verdict as well. The progress report lists assignment
+  IDs, not source case IDs.
+
+### Week 8 batch
+
+Planning target: 40–60 double-annotated cases (final 200 in Week 10). Record the
+batch here when it is agreed:
+
+| Field | Value |
+|---|---|
+| Batch ID | _to agree_ |
+| Batch size and category mix | _to agree_ |
+| Reviewers and pairing | _to agree_ |
+| Adjudicator | _to agree_ |
+| Deadline | _to agree_ |
+
+Choose the batch mix with the remaining category counts in mind (for example,
+ESH and NAH candidates are scarce). Golden candidate IDs stay excluded from RAG
+indexing, threshold tuning and model selection throughout.
+
 ## Current Status
 
 The EVAL-01 selection, validation, and review-preparation code is implemented
@@ -333,8 +401,15 @@ and covered by synthetic tests. A preliminary real-data run with the
 combined-stratified DATA-04 export selected 180 candidates with zero validation
 errors; the automatically selectable categories filled their quotas.
 
-The final dataset still requires 20 human-nominated missing-context cases,
-verified semantic isolation from RAG-04, independent annotations, adjudication,
+RAG-04 (#36) is merged: final candidates must now come from the guarded
+semantic selection (`scripts/select_semantic_golden.py`) with a verified
+`semantic_selection_audit.json`; the preliminary 180-candidate run predates it
+and is not used for annotation. The EVAL-02 annotation tooling (independent
+reviewer files, locking, per-reviewer-pair agreement and progress reports) is
+implemented and covered by synthetic tests.
+
+The final dataset still requires the guarded real-data selection,
+20 human-nominated missing-context cases, independent annotations, adjudication,
 final quota and source checks, and a dataset freeze.
 
 ## References
