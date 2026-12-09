@@ -97,14 +97,20 @@ No story text, embedding similarity, or saved reranker score was modified; revis
 
 ### Revised Review (49 duplicates / 41 non-duplicates; offline rescore, no new inference)
 
-| Method | TP | FP | FN | TN | Recall | Precision |
-|---|---:|---:|---:|---:|---:|---:|
-| Cosine-only (0.95) | 43 | 0 | 6 | 41 | 87.8% | 100.0% |
-| Two-stage (`min`) | 47 | 1 | 2 | 40 | 95.9% | 97.9% |
-| **Two-stage (`average`)** | **49** | **1** | **0** | **40** | **100.0%** | **98.0%** |
-| Two-stage (`max`) | 49 | 3 | 0 | 38 | 100.0% | 94.2% |
+Pinned verifier revision: `Qwen/Qwen3-Reranker-0.6B` @ `e61197ed45024b0ed8a2d74b80b4d909f1255473`.
 
-At the fixed 0.50 verifier threshold, arithmetic mean aggregation achieved the strongest observed trade-off, recovering six duplicate pairs missed by the 0.95 cosine baseline while introducing one false positive.
+| Method | TP | FP | FN | TN | Recall | Precision | Non-dup FPR |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Cosine-only (0.95) | 43 | 0 | 6 | 41 | 87.76% | 100.0% | 0.0% |
+| Verifier-alone (`average`, 0.50) | 49 | 1 | 0 | 40 | 100.0% | 98.0% | 2.44% |
+| Two-stage (`min`, 0.50) | 47 | 1 | 2 | 40 | 95.9% | 97.9% | 2.44% |
+| **Two-stage (`average`, 0.50)** | **49** | **1** | **0** | **40** | **100.0%** | **98.0%** | **2.44%** |
+| Two-stage (`max`, 0.50) | 49 | 3 | 0 | 38 | 100.0% | 94.2% | 7.32% |
+| Exploratory zero-FP cutoff (`0.7832710444927217`, in-sample only) | 47 | 0 | 2 | 41 | 95.92% | 100.0% | 0.0% |
+
+At the fixed 0.50 verifier threshold, arithmetic mean aggregation achieved the strongest observed trade-off, recovering six duplicate pairs missed by the 0.95 cosine baseline while introducing one false positive (`2.44%` non-duplicate FPR).
+
+> **Exploratory caveat:** The reviewed 90-pair development sample has already influenced the experiment. Choosing a threshold here is tuning, not independent validation. Re-label and evaluate a fresh development sample before production use.
 
 ### Candidate Generation (Stage 1 Cosine Floor = 0.55)
 

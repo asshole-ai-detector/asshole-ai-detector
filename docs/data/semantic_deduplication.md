@@ -159,13 +159,18 @@ paired with the separately required human-reviewed real-data threshold report.
 
 ## Validation results
 
+Real-data threshold validation was run on **90 human-reviewed development pairs** (45 lightly edited copies and 45 nearest neighbours from an unfiltered `prepare_data.py` export; initial review `51` duplicate / `39` not duplicate, revised after manual error review to `49` duplicate / `41` not duplicate). See `docs/data/semantic_pair_verifier_experiment.md` for full methodology, error analysis, and limitations.
+
 | Item | Value |
 | --- | --- |
-| Run date / hardware | _to fill after the real run_ |
-| Threshold | 0.95 (initial) |
-| Reviewed pairs (duplicate / not duplicate) | _to fill_ |
-| Lowest duplicate similarity | _to fill_ |
-| Highest non-duplicate similarity | _to fill_ |
-| Missed duplicates / flagged non-duplicates | _to fill_ |
-| Near-duplicates removed in preprocessing | _to fill_ |
-| Decision | _keep 0.95 or adjust_ |
+| Embedding model / initial cosine threshold | `Qwen/Qwen3-Embedding-0.6B` / `0.95` (initial) |
+| Reviewed development pairs (revised) | 90 (`49` duplicate / `41` not duplicate; initial review `51` / `39`) |
+| Cosine-only baseline (`0.95`) outcomes | `TP=43`, `FP=0`, `FN=6`, `TN=41` — recall `87.76%` (`0.8776`), precision `100.0%` (`1.0`), non-duplicate FPR `0.0%` (`0.0`) |
+| Missed duplicates / flagged non-duplicates (`0.95`) | `6` missed duplicates / `0` flagged non-duplicates |
+| Lowest duplicate / highest non-duplicate cosine similarity | Retained in private validation JSON (not included in aggregate summary) |
+| Two-stage pair-verifier follow-up (`Qwen/Qwen3-Reranker-0.6B`, rev `e61197ed45024b0ed8a2d74b80b4d909f1255473`) | Stage 1 cosine floor `0.55` kept `85/90` candidates (`100.0%` duplicate recall); bidirectional `average` at `0.50` gave `TP=49`, `FP=1`, `FN=0`, `TN=40` — recall `100.0%`, precision `98.0%`, FPR `2.44%` (identical to `verifier_alone`) |
+| Exploratory in-sample zero-FP verifier cutoff (`0.7832710444927217`) | `TP=47`, `FP=0`, `FN=2`, `TN=41` — recall `95.92%` (`0.9592`), precision `100.0%`, FPR `0.0%` (in-sample tuning only) |
+| Near-duplicates removed in full-corpus preprocessing | Not finalized yet (cosine-only `0.95` missed 6/49 duplicates; full-corpus semantic deduplication deferred pending independent validation) |
+| Decision | Keep `0.95` as the unvalidated initial default in `configs/default.yaml`; do **not** integrate the two-stage verifier into production deduplication yet (`Part of #25`). Retain the pinned reranker configuration (`e61197ed45024b0ed8a2d74b80b4d909f1255473`) for independent validation on a fresh development sample. |
+
+> **Exploratory caveat:** The reviewed 90-pair development sample has already influenced the experiment. Choosing a threshold here is tuning, not independent validation. Re-label and evaluate a fresh development sample before production use.
