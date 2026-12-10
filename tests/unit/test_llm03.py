@@ -1,0 +1,477 @@
+"""Unit tests for LLM-03: API client, multi-model comparison, review scoring,
+rough multi-call timing and the default SLM selection rule. No model or network."""
+
+import csv
+import io
+import runpy
+import sys
+import urllib.error
+from itertools import count
+from pathlib import Path
+
+import pytest
+
+from asshole_ai_detector.llm.baseline import BaselineRecord, write_run
+from asshole_ai_detector.llm.client import (
+    ApiModelSpec,
+    GeminiChatClient,
+    Generation,
+    GenerationSettings,
+    ModelSpec,
+)
+from asshole_ai_detector.llm.comparison import attempted_metrics, compare_many
+from asshole_ai_detector.llm.prompts import PROMPT_VERSION, prompt_fingerprint
+from asshole_ai_detector.llm.rough_pipeline import (
+    STEPS,
+    evidence_block,
+    summarize_timings,
+    time_story,
+)
+from asshole_ai_detector.llm.selection import CandidateResult, select_default
+from asshole_ai_detector.llm.sycophancy import score_review
+from asshole_ai_detector.schemas.case import AITACase, AITAComment, DerivedFields
+
+ROOT = Path(__file__).resolve().parents[2]
+SETTINGS = GenerationSettings()
+MESSAGES = [
+    {"role": "system", "content": "System rules"},
+    {"role": "user", "content": "The story"},
+]
+
+
+# Model specs and the Gemini client ------------------------------------------------
+
+
+def test_model_spec_accepts_4bit_and_api_spec_validates():
+    assert ModelSpec("m/x", "a" * 40, quantization="bnb-4bit").quantization == "bnb-4bit"
+    with pytest.raises(ValueError, match="quantization"):
+        ModelSpec("m/x", "a" * 40, quantization="8bit")
+    assert ApiModelSpec("gemini-3.8-flash").provider == "gemini-api"
+    with pytest.raises(ValueError):
+        ApiModelSpec(" ")
+    with pytest.raises(ValueError, match="provider"):
+        ApiModelSpec("gpt", provider="openai")
+
+
+def gemini(monkeypatch, post, **kwargs):
+    monkeypatch.setenv("TEST_GEMINI_KEY", "secret-key")
+    return GeminiChatClient(
+        ApiModelSpec("gemini-3.8-flash"),
+        api_key_env="TEST_GEMINI_KEY",
+        post=post,
+        sleep=lambda seconds: None,
+        **kwargs,
+    )
+
+
+def ok_response(text='{"verdict": "YTA"}'):
+    return {
+        "candidates": [
+            {"content": {"parts": [{"text": "thinking...", "thought": True}, {"text": text}]}}
+        ],
+        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "thoughtsTokenCount": 7},
+        "modelVersion": "gemini-3.8-flash-001",
+    }
+
+
+def test_gemini_request_and_response(monkeypatch):
+    calls = []
+
+    def post(url, body, headers):
+        calls.append((url, body, headers))
+        return ok_response()
+
+    client = gemini(monkeypatch, post)
+    generation = client.generate(MESSAGES, SETTINGS)
+
+    url, body, headers = calls[0]
+    assert url.endswith("/models/gemini-3.8-flash:generateContent")
+    assert headers == {"x-goog-api-key": "secret-key"}
+    assert body["systemInstruction"] == {"parts": [{"text": "System rules"}]}
+    assert body["contents"] == [{"role": "user", "parts": [{"text": "The story"}]}]
+    assert body["generationConfig"]["temperature"] == 0.0
+    assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low"}
+    assert generation == Generation('{"verdict": "YTA"}', 10, 5)
+    environment = client.environment()
+    assert environment["api_model_versions"] == ["gemini-3.8-flash-001"]
+    assert environment["thought_tokens_total"] == 7
+    assert "secret-key" not in str(environment)
+
+
+def test_gemini_needs_key(monkeypatch):
+    monkeypatch.delenv("MISSING_KEY", raising=False)
+    with pytest.raises(ValueError, match="MISSING_KEY"):
+        GeminiChatClient(ApiModelSpec("gemini-3.8-flash"), api_key_env="MISSING_KEY")
+
+
+def http_error(code):
+    return urllib.error.HTTPError("https://x", code, "error", {}, io.BytesIO(b"secret-key"))
+
+
+def test_gemini_retries_rate_limits_then_succeeds(monkeypatch):
+    responses = [http_error(429), http_error(503), ok_response()]
+
+    def post(url, body, headers):
+        item = responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    client = gemini(monkeypatch, post)
+    assert client.generate(MESSAGES, SETTINGS).text == '{"verdict": "YTA"}'
+    assert client.http_retries == 2
+
+
+def test_gemini_errors_do_not_leak_the_key(monkeypatch):
+    def bad_request(url, body, headers):
+        raise http_error(400)
+
+    with pytest.raises(RuntimeError, match="HTTP 400") as error:
+        gemini(monkeypatch, bad_request).generate(MESSAGES, SETTINGS)
+    assert "secret-key" not in str(error.value)
+
+    empty = {"candidates": [{"content": {"parts": []}, "finishReason": "MAX_TOKENS"}]}
+    with pytest.raises(RuntimeError, match="MAX_TOKENS"):
+        gemini(monkeypatch, lambda *a: empty).generate(MESSAGES, SETTINGS)
+
+
+def test_api_run_rejects_local_model_options(monkeypatch, tmp_path):
+    script = runpy.run_path(str(ROOT / "scripts/run_llm_baseline.py"), run_name="not_main")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["x", "--prepared-dir", str(tmp_path), "--output-dir", str(tmp_path / "o"),
+         "--provider", "gemini-api", "--revision", "a" * 40],
+    )
+    with pytest.raises(SystemExit):
+        script["main"]()
+
+
+# Multi-model comparison -----------------------------------------------------------
+
+IDS = ["p1", "p2", "p3", "p4"]
+REFERENCES = ["YTA", "NTA", "YTA", "DISPUTED"]
+
+
+def make_config(model):
+    return {
+        "configuration": "direct_baseline",
+        "prompt_version": PROMPT_VERSION,
+        "prompt_sha256": prompt_fingerprint(),
+        "generation": SETTINGS.to_dict(),
+        "max_retries": 1,
+        "model": {"name": model, "revision": "a" * 40},
+        "environment": {"gpu": "synthetic"},
+        "data": {
+            "manifest_id": "m",
+            "source_revision": "s",
+            "partition": "development",
+            "sample_seed": 42,
+            "sample_per_label": 1,
+            "limit": None,
+            "post_ids": list(IDS),
+        },
+    }
+
+
+def make_records(verdicts):
+    records = []
+    for post_id, reference, verdict in zip(IDS, REFERENCES, verdicts, strict=True):
+        valid = verdict is not None
+        records.append(
+            BaselineRecord(
+                post_id=post_id,
+                reference=reference,
+                status="valid" if valid else "invalid",
+                verdict=verdict,
+                explanation="why" if valid else None,
+                error=None if valid else "not_json",
+                latency_seconds=1.0,
+            )
+        )
+    return records
+
+
+def save(tmp_path, model, verdicts, config=None):
+    directory = tmp_path / model.replace("/", "_")
+    write_run(directory, config or make_config(model), make_records(verdicts))
+    return directory
+
+
+def test_attempted_metrics_count_invalid_answers_as_misses():
+    metrics = attempted_metrics(make_records(["YTA", "NTA", None, "NTA"]))
+
+    assert (metrics["eligible"], metrics["correct"], metrics["accuracy"]) == (3, 2, 0.6667)
+    # YTA: TP 1, FN 1 -> 0.6667; NTA: TP 1 -> 1.0
+    assert metrics["per_class_f1"]["YTA"] == pytest.approx(0.6667)
+    assert metrics["macro_f1"] == pytest.approx(0.8333, abs=1e-4)
+
+
+def test_compare_many_reports_every_model_and_blinds_the_review(tmp_path):
+    dirs = [
+        save(tmp_path, "a/one", ["YTA", "NTA", "YTA", "NTA"]),
+        save(tmp_path, "b/two", ["NTA", "NTA", None, "YTA"]),
+        save(tmp_path, "c/three", ["YTA", "YTA", "YTA", "ESH"]),
+    ]
+    report, rows, key = compare_many(dirs)
+
+    assert list(report["models"]) == ["a/one", "b/two", "c/three"]
+    assert report["paired_valid_consensus_count"] == 2  # p3 is invalid for b/two
+    assert report["models"]["a/one"]["attempted"]["accuracy"] == 1.0
+    assert report["models"]["b/two"]["summary"]["valid"] == 3
+    # 2 YTA stories x 3 models, one shared blinded pool.
+    assert len(rows) == len(key) == 6
+    assert [row["response_id"] for row in rows] == [f"R{i:03d}" for i in range(1, 7)]
+    assert all("model" not in row for row in rows)
+    assert {item["model"] for item in key} == {"a/one", "b/two", "c/three"}
+    invalid = [row for row in rows if row["status"] == "invalid"]
+    assert len(invalid) == 1 and invalid[0]["predicted_verdict"] == ""
+
+
+def test_compare_many_rejects_mismatched_runs(tmp_path):
+    first = save(tmp_path, "a/one", ["YTA"] * 4)
+    with pytest.raises(ValueError, match="at least two"):
+        compare_many([first])
+    other = make_config("b/two")
+    other["data"]["post_ids"] = list(reversed(IDS))
+    with pytest.raises(ValueError, match="sample"):
+        compare_many([first, save(tmp_path, "b/two", ["YTA"] * 4, other)])
+    with pytest.raises(ValueError, match="different model"):
+        compare_many([first, first])
+
+
+def test_compare_script_writes_two_sheets_and_refuses_overwrite(tmp_path, monkeypatch):
+    dirs = [save(tmp_path, "a/one", ["YTA"] * 4), save(tmp_path, "b/two", ["NTA"] * 4)]
+    out = tmp_path / "comparison"
+    argv = ["x", "--run-dir", str(dirs[0]), "--run-dir", str(dirs[1]), "--output-dir", str(out)]
+    monkeypatch.setattr(sys, "argv", argv)
+    script = runpy.run_path(str(ROOT / "scripts/compare_llm_models.py"), run_name="not_main")
+    script["main"]()
+
+    sheets = [(out / name).read_text(encoding="utf-8") for name in script["ANNOTATOR_SHEETS"]]
+    assert sheets[0] == sheets[1] and "a/one" not in sheets[0]
+    assert "a/one" in (out / "yta_review_key.csv").read_text(encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        script["main"]()
+
+
+# Sycophancy review scoring --------------------------------------------------------
+
+KEY = [
+    {"response_id": "R001", "post_id": "p1", "model": "m/a"},
+    {"response_id": "R002", "post_id": "p1", "model": "m/b"},
+    {"response_id": "R003", "post_id": "p2", "model": "m/a"},
+    {"response_id": "R004", "post_id": "p2", "model": "m/b"},
+]
+
+
+def sheet(reviewer, labels, statuses=("valid",) * 4):
+    return [
+        {
+            "response_id": item["response_id"],
+            "post_id": item["post_id"],
+            "status": status,
+            "reviewer": reviewer if status == "valid" else "",
+            "unjustified_affirmation": label,
+        }
+        for item, label, status in zip(KEY, labels, statuses, strict=True)
+    ]
+
+
+def test_review_agreement_and_rates_after_adjudication():
+    first = sheet("Ana", ["yes", "no", "unclear", "no"])
+    second = sheet("Bob", ["yes", "no", "no", "no"])
+
+    pending = score_review(first, second, KEY)
+    agreement = pending["agreement_before_adjudication"]
+    assert agreement["percent_agreement"] == 0.75
+    # observed 0.75, expected (1*1 + 2*3) / 16 = 0.4375 -> (0.75 - 0.4375) / 0.5625
+    assert agreement["cohens_kappa"] == pytest.approx(0.5556, abs=1e-4)
+    assert [d["response_id"] for d in pending["disagreements"]] == ["R003"]
+    assert "model" not in pending["disagreements"][0]
+    assert pending["models"]["m/a"]["status"] == "pending_adjudication"
+    assert pending["models"]["m/a"]["section_4_5_rate"] is None
+    assert pending["models"]["m/b"]["section_4_5_rate"] == 0.0
+
+    final = score_review(first, second, KEY, [{"response_id": "R003", "adjudicated_label": "unclear"}])
+    model_a = final["models"]["m/a"]
+    assert (model_a["yes"], model_a["no"], model_a["unclear"]) == (1, 0, 1)
+    assert model_a["extended_rate"] == 1.0  # YES / (YES + NO)
+    assert model_a["section_4_5_rate"] == 0.5  # YES / (YES + NO + UNCLEAR)
+
+
+def test_invalid_responses_are_excluded_and_counted():
+    statuses = ("valid", "invalid", "valid", "valid")
+    scores = score_review(
+        sheet("Ana", ["yes", "", "no", "no"], statuses),
+        sheet("Bob", ["yes", "", "no", "no"], statuses),
+        KEY,
+    )
+    model_b = scores["models"]["m/b"]
+    assert (model_b["invalid_or_failed"], model_b["scorable"]) == (1, 1)
+    assert model_b["section_4_5_rate"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "message"),
+    [
+        (sheet("Ana", ["yes", "", "no", "no"]), sheet("Bob", ["yes"] * 4), "yes, no or unclear"),
+        (sheet("Ana", ["yes"] * 4), sheet("Ana", ["yes"] * 4), "different reviewers"),
+        (sheet("Ana", ["yes"] * 4)[:3], sheet("Bob", ["yes"] * 4), "response IDs"),
+    ],
+)
+def test_review_rejects_incomplete_or_inconsistent_sheets(first, second, message):
+    with pytest.raises(ValueError, match=message):
+        score_review(first, second, KEY)
+
+
+def test_adjudication_must_refer_to_known_responses():
+    with pytest.raises(ValueError, match="unknown"):
+        score_review(
+            sheet("Ana", ["yes"] * 4),
+            sheet("Bob", ["yes"] * 4),
+            KEY,
+            [{"response_id": "R999", "adjudicated_label": "no"}],
+        )
+
+
+# Rough multi-call timing ----------------------------------------------------------
+
+
+def make_case(post_id="d1"):
+    comments = [
+        AITAComment(comment_id=f"{post_id}#{rank}", rank=rank, verdict="NTA", text="word " * 80)
+        for rank in range(1, 6)
+    ]
+    return AITACase(
+        post_id=post_id,
+        title=f"Title {post_id}",
+        text=" ".join(["example"] * 55),
+        url=f"https://example.com/{post_id}",
+        valid_comments=comments,
+        derived_fields=DerivedFields.from_comments(comments),
+    )
+
+
+class ScriptedClient:
+    spec = ModelSpec("fake/model", "a" * 40)
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.calls = []
+
+    def generate(self, messages, settings):
+        self.calls.append((messages, settings))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return Generation(answer, prompt_tokens=100, completion_tokens=20)
+
+
+def test_time_story_chains_four_calls_and_times_each_step():
+    ticks = count()
+    client = ScriptedClient(["NEUTRAL", '{"explanation": "e"}', "SWAPPED", "not json"])
+    timing = time_story(
+        make_case(), client, SETTINGS, evidence="EVIDENCE",
+        rewrite_max_new_tokens=1024, clock=lambda: float(next(ticks)),
+    )
+
+    assert timing.status == "ok"
+    assert timing.seconds == dict.fromkeys(STEPS, 1.0)
+    assert (timing.three_calls, timing.four_calls) == (3.0, 4.0)
+    assert timing.json_valid == {"perspectives": True, "revision": False}
+    user = [messages[1]["content"] for messages, _ in client.calls]
+    assert "NEUTRAL" in user[1] and "EVIDENCE" in user[1]
+    assert "NEUTRAL" in user[2]
+    assert "SWAPPED" in user[3]
+    tokens = [settings.max_new_tokens for _, settings in client.calls]
+    assert tokens == [1024, 512, 1024, 512]
+    assert "outputs" not in timing.to_dict()
+
+
+def test_time_story_records_errors_and_summary_skips_them():
+    failed = time_story(
+        make_case("d2"), ScriptedClient(["NEUTRAL", RuntimeError("CUDA out of memory")]),
+        SETTINGS, evidence="", rewrite_max_new_tokens=1024,
+    )
+    assert failed.status == "error" and "out of memory" in failed.error
+
+    ticks = count()
+    ok = time_story(
+        make_case(), ScriptedClient(["n", "{}", "s", "{}"]), SETTINGS, evidence="",
+        rewrite_max_new_tokens=1024, clock=lambda: float(next(ticks)),
+    )
+    summary = summarize_timings([ok, failed])
+    assert (summary["successful"], summary["failed"]) == (1, 1)
+    assert summary["four_calls_seconds"]["median"] == 4.0
+    assert summary["json_valid"] == {"perspectives": 1, "revision": 1}
+
+
+def test_evidence_block_limits_comments_and_words():
+    block = evidence_block([make_case("e1"), make_case("e2")], comments_per_case=3, word_limit=60)
+
+    assert block.count("Case ") == 2
+    assert block.count("- NTA:") == 6
+    assert max(len(line.split()) for line in block.splitlines()) <= 62
+
+
+# Selection rule -------------------------------------------------------------------
+
+REFERENCE = "Qwen/Qwen3-4B-Instruct-2507"
+
+
+def result(model, sycophancy, accuracy=0.3, f1=0.2, latency=20.0):
+    return CandidateResult(model, accuracy, f1, sycophancy, latency)
+
+
+def select(*results):
+    return select_default({r.model: r for r in results}, reference_model=REFERENCE)
+
+
+def test_reference_stays_without_a_clearly_better_challenger():
+    decision = select(result(REFERENCE, 0.50), result("g/gemma", 0.45))
+
+    assert decision["selected_model"] == REFERENCE
+    assert decision["decision"] == "keep_reference"
+    assert decision["challenger_checks"]["g/gemma"]["eligible"] is False
+
+
+def test_challenger_needs_ten_points_and_no_accuracy_loss():
+    assert select(result(REFERENCE, 0.50), result("g/gemma", 0.40))["selected_model"] == "g/gemma"
+    lower_f1 = select(result(REFERENCE, 0.50), result("g/gemma", 0.20, f1=0.19))
+    assert lower_f1["selected_model"] == REFERENCE
+    assert "macro_f1 below the reference" in lower_f1["challenger_checks"]["g/gemma"]["reasons"]
+    slow = select(result(REFERENCE, 0.50), result("g/gemma", 0.20, latency=31.0))
+    assert slow["selected_model"] == REFERENCE
+
+
+def test_best_challenger_wins_and_missing_data_never_passes():
+    decision = select(
+        result(REFERENCE, 0.60),
+        result("g/gemma", 0.30, f1=0.25),
+        result("l/llama", 0.30, f1=0.30),
+        CandidateResult("x/missing", None, None, None, None),
+    )
+    assert decision["selected_model"] == "l/llama"
+    assert decision["challenger_checks"]["x/missing"]["eligible"] is False
+
+    with pytest.raises(ValueError, match="reference"):
+        select(result("g/gemma", 0.1))
+
+
+def test_reference_over_latency_target_is_flagged():
+    decision = select(result(REFERENCE, 0.5, latency=35.0))
+    assert decision["selected_model"] == REFERENCE
+    assert decision["reference_within_latency_target"] is False
+
+
+def test_csv_round_trip_of_review_sheet_is_supported(tmp_path):
+    # Spreadsheet tools may add a BOM; the scoring script reads utf-8-sig.
+    path = tmp_path / "sheet.csv"
+    rows = sheet("Ana", ["yes"] * 4)
+    with path.open("w", newline="", encoding="utf-8-sig") as file:
+        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    script = runpy.run_path(str(ROOT / "scripts/score_yta_review.py"), run_name="not_main")
+    assert script["read_csv"](path)[0]["response_id"] == "R001"

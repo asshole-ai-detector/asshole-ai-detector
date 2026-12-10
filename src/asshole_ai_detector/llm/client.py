@@ -3,15 +3,25 @@
 ``ChatClient`` is the interface the baseline uses, so tests can use a fake model
 and later model comparisons (LLM-02) can add other clients. The Transformers
 client loads a model at a pinned revision and decodes greedily by default.
+LLM-03 adds 4-bit loading (the first step of the Section 5 latency mitigation
+ladder) and a Gemini API client for the external API baseline.
 """
 
+import json
+import os
 import platform
 import re
-from collections.abc import Sequence
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
 _PINNED_REVISION = re.compile(r"[0-9a-f]{40}")
+# "none" loads the weights in ``dtype``; "bnb-4bit" uses bitsandbytes NF4 4-bit
+# weights with ``dtype`` compute (needs ``pip install bitsandbytes``).
+QUANTIZATIONS = ("none", "bnb-4bit")
 
 
 @dataclass(frozen=True)
@@ -30,8 +40,7 @@ class ModelSpec:
             raise ValueError("Use a pinned 40-character model revision")
         if self.dtype not in ("float16", "bfloat16", "float32"):
             raise ValueError(f"Unsupported dtype: {self.dtype}")
-        if self.quantization != "none":
-            # Only unquantized loading is implemented; record anything else explicitly.
+        if self.quantization not in QUANTIZATIONS:
             raise ValueError(f"Unsupported quantization: {self.quantization}")
 
 
@@ -72,10 +81,32 @@ class Generation:
     completion_tokens: int | None = None
 
 
+@dataclass(frozen=True)
+class ApiModelSpec:
+    """An external API model (LLM-03 API baseline).
+
+    API models have no downloadable revision; the exact version string the API
+    reports is recorded by the client for every run instead.
+    """
+
+    name: str
+    provider: str = "gemini-api"
+    thinking_level: str | None = "low"
+    max_output_tokens: int = 8192
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ValueError("Model name must not be empty")
+        if self.provider != "gemini-api":
+            raise ValueError(f"Unsupported API provider: {self.provider}")
+        if self.max_output_tokens < 1:
+            raise ValueError("max_output_tokens must be positive")
+
+
 class ChatClient(Protocol):
     """A chat model that turns messages into text."""
 
-    spec: ModelSpec
+    spec: ModelSpec | ApiModelSpec
 
     def generate(
         self, messages: Sequence[dict[str, str]], settings: GenerationSettings
@@ -102,9 +133,27 @@ class TransformersChatClient:
         self.tokenizer = AutoTokenizer.from_pretrained(
             spec.name, revision=spec.revision
         )
-        self.model = AutoModelForCausalLM.from_pretrained(
-            spec.name, revision=spec.revision, dtype=getattr(torch, spec.dtype)
-        ).to(self.device)
+        dtype = getattr(torch, spec.dtype)
+        if spec.quantization == "bnb-4bit":
+            from transformers import BitsAndBytesConfig
+
+            if not self.device.startswith("cuda"):
+                raise ValueError("4-bit loading needs a CUDA GPU")
+            self.model = AutoModelForCausalLM.from_pretrained(
+                spec.name,
+                revision=spec.revision,
+                dtype=dtype,
+                quantization_config=BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_compute_dtype=dtype,
+                ),
+                device_map={"": self.device},
+            )
+        else:
+            self.model = AutoModelForCausalLM.from_pretrained(
+                spec.name, revision=spec.revision, dtype=dtype
+            ).to(self.device)
         self.model.eval()
 
     def generate(
@@ -141,6 +190,11 @@ class TransformersChatClient:
 
         torch = self._torch
         gpu = torch.cuda.get_device_name(0) if self.device.startswith("cuda") else None
+        peak = (
+            round(torch.cuda.max_memory_allocated() / 2**20, 1)
+            if self.device.startswith("cuda")
+            else None
+        )
         return {
             "python": platform.python_version(),
             "platform": platform.platform(),
@@ -148,4 +202,128 @@ class TransformersChatClient:
             "transformers": transformers.__version__,
             "device": self.device,
             "gpu": gpu,
+            "peak_gpu_memory_mb": peak,
+        }
+
+
+# External API baseline -------------------------------------------------------------
+
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+_RETRY_STATUS = (429, 500, 503)
+
+
+def _post_json(url: str, body: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", **headers},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=120) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+class GeminiChatClient:
+    """Gemini API (generateContent) with the same messages as the local models.
+
+    The key is read from an environment variable (a Colab secret), never from
+    the configuration or the command line. Temperature 0 approximates greedy
+    decoding. Rate-limit and server errors are retried with backoff; the wait is
+    part of the measured latency, so API latency is not comparable to local GPU
+    latency. Every model version the API reports is recorded.
+    """
+
+    def __init__(
+        self,
+        spec: ApiModelSpec,
+        *,
+        api_key_env: str = "GEMINI_API_KEY",
+        max_attempts: int = 5,
+        post: Callable[[str, dict[str, Any], dict[str, str]], dict[str, Any]] = _post_json,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        key = os.environ.get(api_key_env, "").strip()
+        if not key:
+            raise ValueError(f"Set the {api_key_env} environment variable (never commit keys)")
+        self.spec = spec
+        self._key = key
+        self._post = post
+        self._sleep = sleep
+        self.max_attempts = max_attempts
+        self.model_versions: set[str] = set()
+        self.http_retries = 0
+        self.thought_tokens = 0
+
+    def _body(
+        self, messages: Sequence[dict[str, str]], settings: GenerationSettings
+    ) -> dict[str, Any]:
+        system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+        contents = [
+            {
+                "role": "model" if message["role"] == "assistant" else "user",
+                "parts": [{"text": message["content"]}],
+            }
+            for message in messages
+            if message["role"] != "system"
+        ]
+        config: dict[str, Any] = {
+            # Thinking tokens count toward this limit, so it is larger than the
+            # local models' max_new_tokens; the answer itself is still short JSON.
+            "maxOutputTokens": self.spec.max_output_tokens,
+            "temperature": settings.temperature if settings.do_sample else 0.0,
+        }
+        if settings.do_sample and settings.top_p is not None:
+            config["topP"] = settings.top_p
+        if self.spec.thinking_level is not None:
+            config["thinkingConfig"] = {"thinkingLevel": self.spec.thinking_level}
+        body: dict[str, Any] = {"contents": contents, "generationConfig": config}
+        if system:
+            body["systemInstruction"] = {"parts": [{"text": system}]}
+        return body
+
+    def generate(
+        self, messages: Sequence[dict[str, str]], settings: GenerationSettings
+    ) -> Generation:
+        url = GEMINI_URL.format(model=self.spec.name)
+        body = self._body(messages, settings)
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                response = self._post(url, body, {"x-goog-api-key": self._key})
+                break
+            except urllib.error.HTTPError as error:
+                if error.code not in _RETRY_STATUS or attempt == self.max_attempts:
+                    # The message never contains the key (it is sent in a header).
+                    raise RuntimeError(f"Gemini API HTTP {error.code}") from None
+                self.http_retries += 1
+                self._sleep(min(60.0, 2.0**attempt))
+        version = response.get("modelVersion")
+        if version:
+            self.model_versions.add(str(version))
+        candidates = response.get("candidates") or []
+        if not candidates:
+            raise RuntimeError("Gemini API returned no candidates")
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        text = "".join(
+            part.get("text", "") for part in parts if not part.get("thought", False)
+        )
+        if not text:
+            reason = candidates[0].get("finishReason", "unknown")
+            raise RuntimeError(f"Gemini API returned no text (finishReason={reason})")
+        usage = response.get("usageMetadata") or {}
+        self.thought_tokens += int(usage.get("thoughtsTokenCount") or 0)
+        return Generation(
+            text=text,
+            prompt_tokens=usage.get("promptTokenCount"),
+            completion_tokens=usage.get("candidatesTokenCount"),
+        )
+
+    def environment(self) -> dict[str, Any]:
+        return {
+            "python": platform.python_version(),
+            "platform": platform.platform(),
+            "device": "external_api",
+            "provider": self.spec.provider,
+            "api_model_versions": sorted(self.model_versions),
+            "http_retries": self.http_retries,
+            "thought_tokens_total": self.thought_tokens,
         }

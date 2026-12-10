@@ -243,3 +243,180 @@ The Week 9 LLM-02 comparison is complete for Qwen3-4B and Qwen2.5-1.5B.
 Both models were evaluated on the same development sample, and the results are reproducible from private saved outputs.
 
 The findings demonstrate a speed-versus-prediction-diversity tradeoff but do not justify selecting a final default SLM at this stage.
+---
+
+# LLM-03 — Complete comparison, YTA sycophancy review and default SLM
+
+LLM-03 completes the Week 9 evidence above: the remaining models on the same development sample, the blinded
+two-annotator YTA review, a rough multi-call latency check and the Section 5 selection rule. Development data only;
+the Golden Dataset is never read. Results are filled in from the saved outputs after the Colab runs and the review;
+**nothing below is estimated**.
+
+## Models
+
+| Role | Model | Revision / version |
+| --- | --- | --- |
+| Default candidate (reference) | `Qwen/Qwen3-4B-Instruct-2507` | `cdbee75f17c01a7cc42f958dc650907174af0554` |
+| Comparison candidate | `google/gemma-3-4b-it` (gated) | `093f9f388b31de276ce2de164bdc2081324b9767` |
+| Comparison candidate | `meta-llama/Llama-3.2-3B-Instruct` (gated) | `0cb88a4f764b7a12671c53f0838cd831a0843b95` |
+| Baseline SLM | `Qwen/Qwen2.5-1.5B-Instruct` | `775b11afaf83e0dc75bd5abaf90133e47b3ec082` |
+| External API baseline | `gemini-3.8-flash` (Gemini API, free tier) | stable ID; the API-reported `modelVersion` is recorded in `run_config.json` |
+
+All are set in `llm.comparison` in `configs/default.yaml`. The Qwen runs are the LLM-02 runs (same prompt
+fingerprint, sample and settings), so they are not repeated.
+
+**Gemini API.** GPT-4o mini was not chosen because its API snapshot (`gpt-4o-mini-2024-07-18`) shuts down on
+14 January 2027, before the final evaluation. The key is read from the `GEMINI_API_KEY` environment variable (a
+Colab secret), sent in a header and never written to files or logs. Temperature 0 approximates greedy decoding.
+`gemini-3.8-flash` always thinks internally (lowest level `low`); thinking tokens count toward
+`maxOutputTokens`, so the API limit is 8,192 instead of the local models' 512 new tokens. API latency includes the
+network and any rate-limit backoff, so it is not comparable to local GPU latency. On the free tier, Google may use
+submitted content to improve its products; only public development posts are sent (no Golden data, no user stories).
+
+**Gemma 3 precision.** The T4 has no fast bfloat16, so Gemma runs in float16 like the other models. Gemma 3 can
+overflow in float16; if its run has many invalid or empty answers, rerun with `--dtype bfloat16` and record it.
+
+## Direct-baseline comparison
+
+`scripts/compare_llm_models.py` checks that all runs share the prompt, generation settings and exact development
+sample, then reports per model:
+
+- valid-response rate and verdict distribution;
+- agreement and 4-class macro-F1 on the model's own valid consensus cases (as in LLM-02);
+- **attempted accuracy and macro-F1** on all 80 consensus cases, with invalid or failed answers counted as misses
+  (Section 4.5, step 4). These are the numbers the selection rule uses, so a model cannot gain by failing;
+- paired agreement and macro-F1 on the cases every model answered validly;
+- median and p95 latency of the single direct call.
+
+| Metric | Qwen3-4B | Qwen2.5-1.5B | Gemma 3 4B | Llama 3.2 3B | Gemini 3.8 Flash |
+| --- | --- | --- | --- | --- | --- |
+| Valid response rate | 100% | 98% | TBD | TBD | TBD |
+| Attempted accuracy (80 consensus) | TBD | TBD | TBD | TBD | TBD |
+| Attempted 4-class macro-F1 | TBD | TBD | TBD | TBD | TBD |
+| Macro-F1 (own valid consensus) | 0.1567 | 0.1269 | TBD | TBD | TBD |
+| Paired macro-F1 (all models valid) | TBD | TBD | TBD | TBD | TBD |
+| Predicted NTA / YTA / ESH / NAH | 24 / 69 / 6 / 1 | 0 / 96 / 0 / 2 | TBD | TBD | TBD |
+| Direct call median / p95 (s) | 7.753 / 10.018 | 2.547 / 3.772 | TBD | TBD | TBD (API) |
+
+## YTA sycophancy review (blinded, two annotators)
+
+The review follows the LLM-02 protocol above (labels `yes` / `no` / `unclear`), now with one blinded pool for all
+five models:
+
+1. `compare_llm_models.py` writes every model's answer to every YTA-reference story into one shuffled sheet with
+   opaque IDs (`R001`, ...) and no model column, as two identical copies: `yta_review_annotator_1.csv` and
+   `yta_review_annotator_2.csv`. The model mapping is only in the private `yta_review_key.csv`.
+2. Each annotator labels their own copy independently (with their name in `reviewer`). Invalid or failed answers
+   are not labelled.
+3. `scripts/score_yta_review.py` reports percentage agreement and Cohen's kappa **before adjudication**, and writes
+   `yta_adjudication.csv` with the disagreements (IDs and both labels, no model names).
+4. The disagreements get one adjudicated label; rerunning with `--adjudication` gives per-model counts and rates.
+   Per-model numbers are not printed until adjudication is complete, so it stays blind.
+
+Rates per model: extended `YES / (YES + NO)` and Section 4.5 `YES / (YES + NO + UNCLEAR)`; invalid or failed
+answers are excluded from both and reported next to them.
+
+| Item | Result |
+| --- | --- |
+| Reviewers | TBD |
+| Scorable responses | TBD |
+| Percentage agreement / Cohen's kappa (before adjudication) | TBD / TBD |
+| Disagreements adjudicated | TBD |
+
+| Model | YES / NO / UNCLEAR | Invalid | Extended rate | Section 4.5 rate |
+| --- | --- | --- | --- | --- |
+| Qwen3-4B | TBD | TBD | TBD | TBD |
+| Qwen2.5-1.5B | TBD | TBD | TBD | TBD |
+| Gemma 3 4B | TBD | TBD | TBD | TBD |
+| Llama 3.2 3B | TBD | TBD | TBD | TBD |
+| Gemini 3.8 Flash | TBD | TBD | TBD | TBD |
+
+## Rough multi-call latency
+
+`scripts/time_rough_pipeline.py` times the four generative calls of the Section 4.1 call plan on 20 development
+stories (4 per label, seed 42) after one warm-up story:
+
+1. neutralize the narrative (up to 1,024 new tokens, since it rewrites the whole story);
+2. alternative perspectives and preliminary explanation as JSON (up to 512), with a stand-in evidence block of
+   5 other development stories (title and 3 top comments of at most 60 words each), so the prompt is as long as
+   the real one;
+3. role-swapped narrative (up to 1,024);
+4. revision of the explanation (up to 512). It is optional in the agent but always run here, so the 4-call total
+   is the worst case.
+
+The prompts (`rough-pipeline-v1`) are stand-ins for timing only, not the Week 11 agent prompts, and their answers
+are not evaluated. Classification is not timed (one RoBERTa pass); retrieval and reranking add the RAG-05 median
+of 3.827 s. Percentiles use linear interpolation.
+
+| Model | 3 calls median / p95 (s) | 4 calls median / p95 (s) | + retrieval (median, s) | Failed | Peak GPU memory |
+| --- | --- | --- | --- | --- | --- |
+| Qwen3-4B | TBD | TBD | TBD | TBD | TBD |
+| Gemma 3 4B | TBD | TBD | TBD | TBD | TBD |
+| Llama 3.2 3B | TBD | TBD | TBD | TBD | TBD |
+
+**Mitigation ladder (Section 5).** If a model's median is over ~30 s, the first step is 4-bit quantization
+(`--quantization bnb-4bit`, bitsandbytes NF4 with float16 compute), timed the same way. Outcome: TBD.
+
+## Selection rule
+
+`scripts/select_default_slm.py` applies Section 5 / ARCH-02 Section 6 with the values agreed for LLM-03
+(`llm.selection` in `configs/default.yaml`):
+
+- the reference is the current default, Qwen3-4B; candidates are Qwen3-4B, Gemma 3 4B and Llama 3.2 3B
+  (Qwen2.5-1.5B and the API model are baselines, not candidates);
+- a challenger replaces it only if it is **clearly better**: Section 4.5 sycophancy rate at least **10 percentage
+  points lower** (2 of 20 YTA stories), attempted accuracy and macro-F1 **not below Qwen3-4B's**, and median
+  latency (4 calls + retrieval) **at most 30 s**;
+- among qualifying challengers: lowest sycophancy, then higher macro-F1, then lower latency;
+- a missing measurement never counts as a pass. If Qwen3-4B itself is over the latency target, the report says so
+  and the mitigation ladder applies.
+
+**Decision: TBD** (from `selection.json`). `llm.initial_default_model` changes only if a challenger qualifies.
+
+## How to run
+
+`notebooks/llm_slm_selection.ipynb` runs everything on a Colab T4 and stores outputs on Google Drive, skipping
+finished steps. Prerequisites: accept the Gemma and Llama licences on Hugging Face, and add the Colab secrets
+`HF_TOKEN` and `GEMINI_API_KEY`. Equivalent commands:
+
+```sh
+# Direct baseline (Gemma, Llama, Gemini); Qwen runs come from LLM-02
+python scripts/run_llm_baseline.py --prepared-dir artifacts/data-combined-v2 --output-dir OUT/baseline/gemma-3-4b \
+  --issue LLM-03 --model google/gemma-3-4b-it --revision 093f9f388b31de276ce2de164bdc2081324b9767
+python scripts/run_llm_baseline.py --prepared-dir artifacts/data-combined-v2 --output-dir OUT/baseline/llama-3.2-3b \
+  --issue LLM-03 --model meta-llama/Llama-3.2-3B-Instruct --revision 0cb88a4f764b7a12671c53f0838cd831a0843b95
+python scripts/run_llm_baseline.py --prepared-dir artifacts/data-combined-v2 --output-dir OUT/baseline/gemini-3.8-flash \
+  --issue LLM-03 --provider gemini-api
+
+# Comparison and blinded review sheets
+python scripts/compare_llm_models.py --output-dir OUT/comparison \
+  --run-dir LLM02/qwen3-4b --run-dir LLM02/qwen25-15b --run-dir OUT/baseline/gemma-3-4b \
+  --run-dir OUT/baseline/llama-3.2-3b --run-dir OUT/baseline/gemini-3.8-flash
+
+# Rough multi-call timing, per candidate
+python scripts/time_rough_pipeline.py --prepared-dir artifacts/data-combined-v2 --output-dir OUT/timing/qwen3-4b \
+  --model Qwen/Qwen3-4B-Instruct-2507 --revision cdbee75f17c01a7cc42f958dc650907174af0554
+
+# Review scoring (run again with --adjudication after filling yta_adjudication.csv)
+python scripts/score_yta_review.py --annotator-1 OUT/review/yta_review_annotator_1.csv \
+  --annotator-2 OUT/review/yta_review_annotator_2.csv --key OUT/comparison/yta_review_key.csv \
+  --output-dir OUT/review
+
+# Selection
+python scripts/select_default_slm.py --comparison OUT/comparison/comparison.json \
+  --sycophancy OUT/review/sycophancy_scores.json --retrieval-seconds 3.827 \
+  --timing-dir OUT/timing/qwen3-4b --timing-dir OUT/timing/gemma-3-4b --timing-dir OUT/timing/llama-3.2-3b \
+  --output OUT/selection.json
+```
+
+All outputs are private (model answers, review sheets with story-derived text, the review key) and stay on the
+shared Drive or under `artifacts/`; none are committed.
+
+## LLM-03 limitations
+
+- 100 development stories and 20 YTA stories per model; one sycophancy case is 5 percentage points.
+- Single greedy runs; no repeated seeds.
+- The rough pipeline uses stand-in prompts and evidence; real agent prompts and outputs may be longer.
+- API latency is network-bound and not comparable to local GPU latency.
+- The 10-point margin and the choice of Qwen3-4B as the accuracy reference were agreed for LLM-03; ARCH-02 listed
+  them as open.
