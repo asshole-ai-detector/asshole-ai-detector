@@ -1,6 +1,7 @@
 """Real on-disk Chroma, synthetic DATA-05 records, no external models or data."""
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -802,3 +803,79 @@ def test_incomplete_generation_without_attempts_is_rejected(tmp_path):
     # before its attempts/ subdirectory exists.
     with pytest.raises(_IncompleteGeneration):
         _payload_directory(directory, "build123")
+
+
+def test_persisted_vector_rounding_tolerance_and_drift_rejection(
+    tmp_path, monkeypatch
+):
+    from asshole_ai_detector.rag import index as rag_index
+
+    real_client = rag_index._client
+
+    def perturb(vector, delta):
+        # Keep unit norm while shifting the active float32 coordinates by delta.
+        shifted = list(vector)
+        active = next(i for i in range(1023) if shifted[i] != 0.0)
+        x = shifted[active] + delta
+        shifted[active] = x
+        shifted[1023] = math.sqrt(1.0 - x * x)
+        return shifted
+
+    def patch_client(delta):
+        class PerturbingCollection:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def add(self, *, ids, embeddings, metadatas):
+                rounded = [perturb(vector, delta) for vector in embeddings]
+                return self._inner.add(ids=ids, embeddings=rounded, metadatas=metadatas)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        class PerturbingClient:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+            def create_collection(self, *args, **kwargs):
+                return PerturbingCollection(
+                    self._inner.create_collection(*args, **kwargs)
+                )
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        monkeypatch.setattr(
+            rag_index, "_client", lambda directory: PerturbingClient(real_client(directory))
+        )
+
+    # 1. float32 persistence rounding within 1e-5 succeeds across build_index + open_index.
+    data, ok_root = tmp_path / "data", tmp_path / "index-ok"
+    export(data)
+    patch_client(5e-6)
+    generation = build(data, ok_root)
+    monkeypatch.undo()
+
+    with open_index(data, ok_root, embedding_config=CONFIG) as opened:
+        assert opened.directory == generation
+        assert opened.collection.count() == 15
+
+    # 2. Persistence drift exceeding 1e-5 raises ValueError and does not publish.
+    drift_root = tmp_path / "index-drift"
+    patch_client(2e-5)
+    with pytest.raises(ValueError, match="Stored vector drifted for"):
+        build(data, drift_root)
+    monkeypatch.undo()
+
+    with (
+        pytest.raises(FileNotFoundError),
+        open_index(data, drift_root, embedding_config=CONFIG),
+    ):
+        pass

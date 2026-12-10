@@ -37,6 +37,7 @@ DIMENSIONS = 1024
 DEFAULT_INDEX_ROOT = Path("artifacts/rag-02")
 COMPLETE_FILE = "complete.json"
 ATTEMPTS_DIRECTORY = "attempts"
+_PERSISTED_VECTOR_TOLERANCE = 1e-5
 
 
 @dataclass(frozen=True)
@@ -333,7 +334,7 @@ def _populate(
     config: EmbeddingConfig,
     load_embedder: Callable[[EmbeddingConfig], Embedder],
 ) -> str:
-    vectors_digest = sha256()
+    expected_vectors: dict[str, Sequence[float]] = {}
     with _client(directory) as client, (directory / "cases.jsonl").open("xb") as store:
         collection = client.create_collection(
             COLLECTION,
@@ -350,14 +351,42 @@ def _populate(
                 vectors = embedder.embed_documents(batch)
                 if len(vectors) != len(batch):
                     raise ValueError("Embedding count differs from case count")
-                for vector in vectors:
-                    vectors_digest.update(_vector_bytes(vector))
+                for case, vector in zip(batch, vectors, strict=True):
+                    _vector_bytes(vector)
+                    expected_vectors[case.post_id] = vector
                 collection.add(
                     ids=[c.post_id for c in batch],
                     embeddings=vectors,
                     metadatas=[_metadata(c) for c in batch],
                 )
                 store.writelines(_case_line(c) for c in batch)
+
+    vectors_digest = sha256()
+    if inputs.cases:
+        with _client(directory) as client:
+            collection = client.get_collection(COLLECTION, embedding_function=None)
+            for batch in batched(inputs.cases, 256):
+                ids = [c.post_id for c in batch]
+                records = collection.get(ids=ids, include=["embeddings"])
+                rows = {
+                    key: vector
+                    for key, vector in zip(
+                        records["ids"], records["embeddings"], strict=True
+                    )
+                }
+                if rows.keys() != set(ids):
+                    raise ValueError("Collection IDs differ from verified selection")
+                for case in batch:
+                    actual = rows[case.post_id]
+                    expected = expected_vectors[case.post_id]
+                    if len(actual) != DIMENSIONS or any(
+                        not math.isclose(
+                            a, e, rel_tol=0.0, abs_tol=_PERSISTED_VECTOR_TOLERANCE
+                        )
+                        for a, e in zip(actual, expected, strict=True)
+                    ):
+                        raise ValueError(f"Stored vector drifted for {case.post_id}")
+                    vectors_digest.update(_vector_bytes(actual))
     return vectors_digest.hexdigest()
 
 
