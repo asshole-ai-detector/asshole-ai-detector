@@ -170,7 +170,19 @@ Real-data threshold validation was run on **90 human-reviewed development pairs*
 | Lowest duplicate / highest non-duplicate cosine similarity | Retained in private validation JSON (not included in aggregate summary) |
 | Two-stage pair-verifier follow-up (`Qwen/Qwen3-Reranker-0.6B`, rev `e61197ed45024b0ed8a2d74b80b4d909f1255473`) | Stage 1 cosine floor `0.55` kept `85/90` candidates (`100.0%` duplicate recall); bidirectional `average` at `0.50` gave `TP=49`, `FP=1`, `FN=0`, `TN=40` — recall `100.0%`, precision `98.0%`, FPR `2.44%` (identical to `verifier_alone`) |
 | Exploratory in-sample zero-FP verifier cutoff (`0.7832710444927217`) | `TP=47`, `FP=0`, `FN=2`, `TN=41` — recall `95.92%` (`0.9592`), precision `100.0%`, FPR `0.0%` (in-sample tuning only) |
-| Near-duplicates removed in full-corpus preprocessing | Not finalized yet (cosine-only `0.95` missed 6/49 duplicates; full-corpus semantic deduplication deferred pending independent validation) |
-| Decision | Keep `0.95` as the unvalidated initial default in `configs/default.yaml`; do **not** integrate the two-stage verifier into production deduplication yet (`Part of #25`). Retain the pinned reranker configuration (`e61197ed45024b0ed8a2d74b80b4d909f1255473`) for independent validation on a fresh development sample. |
+| Near-duplicates removed in full-corpus preprocessing | `1` pair at or above `0.95` (`qi3zyx` removed as duplicate of `knnega` at cosine `0.967238`; see finalized run below) |
+| Decision | Proceed with **Option B** (cosine-only deduplication at `0.95` in `configs/default.yaml`, `Closes #25`). Retain the pinned `Qwen/Qwen3-Reranker-0.6B` configuration (`e61197ed45024b0ed8a2d74b80b4d909f1255473`) as documented exploratory future work. |
 
 > **Exploratory caveat:** The reviewed 90-pair development sample has already influenced the experiment. Choosing a threshold here is tuning, not independent validation. Re-label and evaluate a fresh development sample before production use.
+
+## Finalized Production Decision & Full-Corpus Run (Issue #25)
+
+- **Decision (Option B):** Frozen at cosine-only deduplication (`threshold: 0.95`) using `Qwen/Qwen3-Embedding-0.6B` (`97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`, 1024-dim, 700 head / 324 tail tokens). On the 90 annotated development pairs, this configuration achieved `87.76%` recall and `0.0%` false positives; the two-stage `Qwen3-Reranker-0.6B` verifier remains documented above as exploratory future work.
+- **Full-Corpus Run (`MattBoraske/reddit-AITA-submissions-and-comments-multiclass` @ `84c229ffd926e8efaa1828a5d3803f29231f2d0e`, seed `42`):**
+  - Raw $\rightarrow$ accepted: `50,000` $\rightarrow$ `47,773` (`2,227` rejected, `0` exact duplicates)
+  - Semantic dedup ($\ge 0.95$): `47,773` $\rightarrow$ `47,772` unique (`1` duplicate pair: `qi3zyx` removed as duplicate of `knnega` at cosine `0.967238`)
+  - Final manifest ID: `3d9a3091c8019a025a59d0ca1651ab22f0e6a41538fd6c6f57b059190d18d8f0` (`final_corpus_sha256: 2f03b9edf2544eca8580b38760cbf959b082a3c38f19db3300cb37ddbfa43761`)
+  - Partition sizes & leakage check: `held_out`: `800` · `development`: `500` · `retrieval`: `46,472` · `unused_test`: `0` (`0` cross-partition or within-partition duplicate pairs)
+- **Downstream Guarded Handoffs:**
+  - **Golden Selection (`select_semantic_golden.py`):** Excluded all `500` development IDs from tuning manifest `5506faef3debe7fa2d49f26b31b3e886c396727118a8bb2bce124f3de89c1c8e` (`inventory_id: 339e45361e35342308de809064e66d1c8616ba16c8e0c80880384153d915e60e`) and selected `180/180` automated candidates (`40` NTA, `40` YTA, `40` ESH, `40` NAH, `20` disputed; `20` `missing_context` reserved for manual nomination) with verified `semantic_selection_audit.json` (`audit_id: 3c3c8ba40ea90cd2dd592433ccc75211c621cff1ae103e6723982246807f5e66`).
+  - **CLF-01 Overlap Filtering (`prepare_classifier_data.py`):** Re-verified Scruples against manifest `3d9a3091…`, rejecting `50` overlapping records (`37` train, `9` validation, `4` test) and exporting `29,875` clean rows (`24,901` train / `2,485` validation / `2,489` test).
