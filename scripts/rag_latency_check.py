@@ -22,6 +22,7 @@ from asshole_ai_detector.data.pipeline import load_prepared
 from asshole_ai_detector.rag.embeddings import (
     DEFAULT_CONFIG_PATH,
     EmbeddingConfig,
+    cap_tokens,
     document_text,
     load_qwen3_embedder,
 )
@@ -44,21 +45,46 @@ def package_version(name: str) -> str | None:
         return None
 
 
-def gpu_memory_mb(torch: Any) -> dict[str, float] | None:
-    """Current and peak GPU memory in MB, or None without CUDA."""
-    if not torch.cuda.is_available():
+def cuda_index(device: str) -> int | None:
+    """GPU number for "cuda" / "cuda:N"; None for any other device."""
+    if not device.startswith("cuda"):
+        return None
+    _, _, number = device.partition(":")
+    return int(number) if number else 0
+
+
+def gpu_memory_mb(torch: Any, device: str) -> dict[str, float] | None:
+    """Current and peak memory in MB of the GPU in use; None when not on CUDA."""
+    index = cuda_index(device)
+    if index is None or not torch.cuda.is_available():
         return None
     return {
-        "allocated_mb": torch.cuda.memory_allocated() / 2**20,
-        "peak_allocated_mb": torch.cuda.max_memory_allocated() / 2**20,
-        "peak_reserved_mb": torch.cuda.max_memory_reserved() / 2**20,
+        "allocated_mb": torch.cuda.memory_allocated(index) / 2**20,
+        "peak_allocated_mb": torch.cuda.max_memory_allocated(index) / 2**20,
+        "peak_reserved_mb": torch.cuda.max_memory_reserved(index) / 2**20,
     }
+
+
+def select_queries(
+    prepared: Any, *, warmup: int, sample_size: int, seed: int
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Development cases by ID, plus warm-up and measured query IDs.
+
+    Only the development partition is sampled; a Golden candidate in the
+    sample stops the run.
+    """
+    development = {case.post_id: case for case in prepared.splits.development}
+    sampled = sample_query_ids(list(development), warmup + sample_size, seed)
+    if set(sampled) & prepared.splits.manifest.held_out_ids:
+        raise ValueError("Query sample overlaps the Golden candidate pool")
+    return development, sampled[:warmup], sampled[warmup:]
 
 
 def environment(torch: Any, device: str) -> dict[str, Any]:
     gpu = None
-    if device.startswith("cuda"):
-        properties = torch.cuda.get_device_properties(0)
+    index = cuda_index(device)
+    if index is not None:
+        properties = torch.cuda.get_device_properties(index)
         gpu = {"name": properties.name, "total_memory_mb": properties.total_memory / 2**20}
     return {
         "python": sys.version.split()[0],
@@ -130,6 +156,8 @@ def main() -> None:
     parser.add_argument("--examples", type=int, default=3)
     args = parser.parse_args()
 
+    if args.sample_size < 1:
+        parser.error("--sample-size must be at least 1")
     if args.warmup < 0 or args.examples < 0:
         parser.error("--warmup and --examples must not be negative")
     if args.output_dir.exists() and any(args.output_dir.iterdir()):
@@ -159,12 +187,9 @@ def main() -> None:
 
     # Query sample: development partition only; Golden candidates are never used.
     prepared = load_prepared(args.prepared_dir, strict=True)
-    development = {case.post_id: case for case in prepared.splits.development}
-    held_out = prepared.splits.manifest.held_out_ids
-    sampled = sample_query_ids(list(development), args.warmup + args.sample_size, seed)
-    if set(sampled) & held_out:
-        raise ValueError("Query sample overlaps the Golden candidate pool")
-    warmup_ids, measured_ids = sampled[: args.warmup], sampled[args.warmup :]
+    development, warmup_ids, measured_ids = select_queries(
+        prepared, warmup=args.warmup, sample_size=args.sample_size, seed=seed
+    )
 
     memory: dict[str, Any] = {}
     load_seconds: dict[str, float] = {}
@@ -172,12 +197,12 @@ def main() -> None:
     start = time.perf_counter()
     embedder = load_qwen3_embedder(embedding_config, device=args.device)
     load_seconds["embedding_model"] = time.perf_counter() - start
-    memory["after_embedding_model"] = gpu_memory_mb(torch)
+    memory["after_embedding_model"] = gpu_memory_mb(torch, args.device)
 
     start = time.perf_counter()
     score_pairs = load_qwen3_reranker(reranker_config, device=args.device)
     load_seconds["reranker_model"] = time.perf_counter() - start
-    memory["after_both_models"] = gpu_memory_mb(torch)
+    memory["after_both_models"] = gpu_memory_mb(torch, args.device)
 
     def embed_query(text: str) -> list[float]:
         return embedder.embed_queries([text])[0]
@@ -212,13 +237,15 @@ def main() -> None:
                 get_case=opened.get_case,
                 score_pairs=score_pairs,
                 top_k=dense_top_k,
+                # RAG-01 cap (700 + 324 tokens) on query and posts before reranking.
+                cap_text=lambda text: cap_tokens(text, embedder.tokenizer, embedding_config),
             )
 
         for post_id in warmup_ids:
             run(post_id)
 
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
+        if cuda_index(args.device) is not None:
+            torch.cuda.reset_peak_memory_stats(cuda_index(args.device))
         rows: list[dict[str, Any]] = []
         for number, post_id in enumerate(measured_ids, start=1):
             try:
@@ -234,7 +261,7 @@ def main() -> None:
                 )
             if number % 10 == 0:
                 print(f"{number}/{len(measured_ids)} queries")
-        memory["peak_during_measurement"] = gpu_memory_mb(torch)
+        memory["peak_during_measurement"] = gpu_memory_mb(torch, args.device)
 
     failures = [row for row in rows if row["status"] != "ok"]
     report = {
@@ -258,6 +285,7 @@ def main() -> None:
             "warmup_policy": "first N sampled development queries run end to end and discarded",
             "dense_top_k": dense_top_k,
             "reranked_pairs_per_query": dense_top_k,
+            "rerank_text_cap": "RAG-01 cap on query and post: first 700 + last 324 tokens",
             "rerank_top_k_for_display": rerank_top_k,
             "timer": "time.perf_counter; model outputs are returned on CPU, so GPU work is complete",
         },

@@ -41,6 +41,7 @@ def time_retrieval(
     get_case: Callable[[str], AITACase | None],
     score_pairs: ScorePairs,
     top_k: int,
+    cap_text: Callable[[str], str] | None = None,
     clock: Callable[[], float] = time.perf_counter,
 ) -> TimedRetrieval:
     """Run dense retrieval and reranking once, timing each stage.
@@ -66,7 +67,7 @@ def time_retrieval(
         top_k=top_k,
     )
     dense_done = clock()
-    reranked = rerank(query, dense, score_pairs=score_pairs)
+    reranked = rerank(query, dense, score_pairs=score_pairs, cap_text=cap_text)
     end = clock()
 
     return TimedRetrieval(
@@ -163,24 +164,29 @@ def index_settings(
 def index_readiness(semantic_scan: str, settings: Mapping[str, Any]) -> dict[str, Any]:
     """State whether the RAG-04 semantic scan backs this index.
 
-    This check never marks an index final or evaluation-safe: that needs a
-    validated RAG-04 threshold, a completed scan and the guarded audit.
+    Following the finalized RAG-04 decision (cosine-only deduplication at 0.95,
+    PR #63), an index is evaluation-safe only when its export completed the
+    semantic scan and it was built and opened with the guarded semantic audit.
+    Any other index is a preliminary development index.
     """
-    guarded = settings.get("index_purpose") == "evaluation_guarded"
-    if semantic_scan == "completed" and guarded:
-        note = (
-            "Semantic scan completed and the index is bound to a semantic audit; "
-            "it is still preliminary until the RAG-04 threshold is independently validated."
-        )
+    audit_id = settings.get("semantic_selection_audit_id")
+    safe = (
+        semantic_scan == "completed"
+        and settings.get("index_purpose") == "evaluation_guarded"
+        and bool(audit_id)
+    )
+    if safe:
+        note = f"Leakage-guarded index (semantic scan completed, audit {audit_id})."
     else:
         note = (
-            f"RAG-04 semantic near-duplicate scan: {semantic_scan}. Preliminary "
-            "development index only; not final or evaluation-safe."
+            f"RAG-04 semantic near-duplicate scan: {semantic_scan}; index purpose: "
+            f"{settings.get('index_purpose')}. Preliminary development index only; "
+            "not evaluation-safe."
         )
     return {
         "rag04_semantic_scan": semantic_scan,
         "index_purpose": settings.get("index_purpose"),
-        "semantic_selection_audit_id": settings.get("semantic_selection_audit_id"),
-        "evaluation_safe": False,
+        "semantic_selection_audit_id": audit_id,
+        "evaluation_safe": safe,
         "note": note,
     }

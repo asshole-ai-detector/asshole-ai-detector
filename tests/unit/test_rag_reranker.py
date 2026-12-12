@@ -260,11 +260,120 @@ def test_index_settings_rejects_mismatches():
         )
 
 
-def test_readiness_is_never_evaluation_safe():
+def test_preliminary_index_is_not_evaluation_safe():
     preliminary = index_readiness("not_run", {"index_purpose": "preliminary_development"})
-    guarded = index_readiness("completed", {"index_purpose": "evaluation_guarded"})
 
     assert preliminary["evaluation_safe"] is False
     assert "not_run" in preliminary["note"]
-    assert guarded["evaluation_safe"] is False
-    assert "still preliminary" in guarded["note"]
+
+
+# Review follow-ups ------------------------------------------------------------------
+
+
+def test_rerank_top_k_larger_than_candidates_and_infinite_scores():
+    ranked = rerank("q", dense_hits("a", "b"), score_pairs=fixed_scores(0.1, 0.9), top_k=10)
+    assert [hit.post_id for hit in ranked] == ["b", "a"]
+
+    for bad in (math.inf, -math.inf):
+        with pytest.raises(ValueError, match="finite"):
+            rerank("q", dense_hits("a", "b"), score_pairs=fixed_scores(0.5, bad))
+
+
+def test_rerank_caps_query_and_posts():
+    seen = []
+
+    def score_pairs(pairs):
+        seen.extend(pairs)
+        return [0.5] * len(pairs)
+
+    rerank("Long Query", dense_hits("a"), score_pairs=score_pairs, cap_text=lambda text: text[:4])
+
+    assert seen == [("long", "Titl")]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"max_length": 63}, {"batch_size": 0}, {"max_length": True}, {"batch_size": True}],
+)
+def test_reranker_config_rejects_bad_sizes(changes):
+    with pytest.raises(ValueError):
+        RerankerConfig(**changes)
+
+
+def install_fake_model(monkeypatch, *, cuda):
+    """Fake torch and sentence_transformers; records how CrossEncoder was built."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    created = {}
+
+    class FakeCrossEncoder:
+        def __init__(self, name, **kwargs):
+            created.update(name=name, **kwargs)
+
+        def predict(self, pairs, **kwargs):
+            created["predict"] = kwargs
+            return [0.25] * len(pairs)
+
+    torch = ModuleType("torch")
+    torch.cuda = SimpleNamespace(is_available=lambda: cuda)
+    torch.float16, torch.float32 = "float16", "float32"
+    torch.nn = SimpleNamespace(Sigmoid=lambda: "sigmoid")
+    sentence_transformers = ModuleType("sentence_transformers")
+    sentence_transformers.CrossEncoder = FakeCrossEncoder
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", sentence_transformers)
+    return created
+
+
+@pytest.mark.parametrize(("cuda", "device", "dtype"), [(True, "cuda", "float16"), (False, "cpu", "float32")])
+def test_load_reranker_picks_device_and_precision(monkeypatch, cuda, device, dtype):
+    from asshole_ai_detector.rag.reranker import load_qwen3_reranker
+
+    created = install_fake_model(monkeypatch, cuda=cuda)
+    score_pairs = load_qwen3_reranker(RerankerConfig())
+
+    assert (created["device"], created["model_kwargs"]) == (device, {"dtype": dtype})
+    assert created["revision"] == RerankerConfig().revision
+    assert score_pairs([]) == []
+    assert "predict" not in created  # no model call for an empty batch
+    assert score_pairs([("q", "d")]) == [0.25]
+    assert created["predict"]["activation_fn"] == "sigmoid"
+
+
+def test_time_retrieval_on_empty_index():
+    def must_not_run(*args):
+        raise AssertionError("no model call for an empty index")
+
+    result = time_retrieval(
+        "query",
+        embed_query=must_not_run,
+        index=FakeIndex([], []),
+        get_case=lambda post_id: None,
+        score_pairs=must_not_run,
+        top_k=30,
+    )
+
+    assert (result.dense, result.reranked) == ([], [])
+    assert result.timings["query_embedding"] == 0.0
+
+
+def test_index_settings_rejects_l2_manifest():
+    manifest = make_manifest()
+    manifest["inputs"]["distance"] = "l2"
+    with pytest.raises(ValueError, match="cosine"):
+        index_settings(
+            manifest, collection_metric="cosine", embedding_manifest=manifest["inputs"]["embedding"]
+        )
+
+
+def test_guarded_completed_index_is_evaluation_safe():
+    safe = index_readiness(
+        "completed",
+        {"index_purpose": "evaluation_guarded", "semantic_selection_audit_id": "audit-1"},
+    )
+    assert safe["evaluation_safe"] is True
+    assert "audit-1" in safe["note"]
+
+    no_audit = index_readiness("completed", {"index_purpose": "evaluation_guarded"})
+    assert no_audit["evaluation_safe"] is False

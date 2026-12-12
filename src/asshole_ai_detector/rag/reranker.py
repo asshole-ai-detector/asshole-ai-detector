@@ -33,7 +33,9 @@ class RerankerConfig:
         "Given a description of an interpersonal conflict, "
         "judge whether the candidate describes a similar conflict"
     )
-    max_length: int = 2048
+    # Query and post are each capped at 1,024 tokens (RAG-01); the rest is room
+    # for the instruction template, so CrossEncoder never truncates a pair.
+    max_length: int = 2304
     batch_size: int = 8
 
     def __post_init__(self) -> None:
@@ -42,8 +44,11 @@ class RerankerConfig:
         # A pinned commit keeps scores reproducible, like the embedding model.
         if not re.fullmatch(r"[0-9a-f]{40}", self.revision):
             raise ValueError("Reranker revision must be a pinned 40-character commit")
-        if self.max_length < 64 or self.batch_size < 1:
-            raise ValueError("max_length must be >= 64 and batch_size positive")
+        # type() rejects bools, which are ints in Python.
+        if type(self.max_length) is not int or self.max_length < 64:
+            raise ValueError("max_length must be an integer >= 64")
+        if type(self.batch_size) is not int or self.batch_size < 1:
+            raise ValueError("batch_size must be a positive integer")
 
     @classmethod
     def from_mapping(cls, rag: Mapping[str, Any]) -> Self:
@@ -91,11 +96,15 @@ def rerank(
     *,
     score_pairs: ScorePairs,
     top_k: int | None = None,
+    cap_text: Callable[[str], str] | None = None,
 ) -> list[RerankedHit]:
     """Score every candidate and order by reranker score (highest first).
 
     Ties keep the dense-search order, so the result is deterministic. ``top_k``
     keeps only the first results (Section 3.5 keeps 15); None keeps all.
+    ``cap_text`` applies the RAG-01 token cap (first 700 + last 324 tokens) to the
+    query and each post, so a long query keeps its ending instead of being cut by
+    the reranker's own truncation.
     """
     if not isinstance(query, str) or not query.strip():
         raise ValueError("Query cannot be empty")
@@ -108,7 +117,9 @@ def rerank(
 
     # Same query normalization as dense retrieval (lowercased, Section 3.5 step 1).
     normalized_query = query.strip().lower()
-    pairs = [(normalized_query, document_text(hit.case)) for hit in hits]
+    cap = cap_text or (lambda text: text)
+    capped_query = cap(normalized_query)
+    pairs = [(capped_query, cap(document_text(hit.case))) for hit in hits]
     scores = [float(score) for score in score_pairs(pairs)]
 
     if len(scores) != len(hits):

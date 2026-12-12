@@ -23,7 +23,7 @@ For each query:
 | Embedding model | `Qwen/Qwen3-Embedding-0.6B` @ `97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`, 1,024 dimensions, fp16 on GPU |
 | Reranker | `Qwen/Qwen3-Reranker-0.6B` @ `e61197ed45024b0ed8a2d74b80b4d909f1255473` (same commit as the RAG-04 verifier experiment), fp16 on GPU |
 | Reranker instruction | `Given a description of an interpersonal conflict, judge whether the candidate describes a similar conflict` |
-| Reranker max length / batch size | 2,048 tokens / 8 pairs. Posts in this dataset are at most about 724 tokens (RAG-01), so pairs are not truncated |
+| Reranker input cap / max length / batch size | Query and post each capped like RAG-01 (first 700 + last 324 tokens) before scoring; max length 2,304 tokens, which fits two capped texts plus the instruction template, so CrossEncoder never cuts a pair; 8 pairs per batch |
 | Dense candidates reranked | 30 per query |
 
 **Query input.** `neutralize_narrative` does not exist yet, so the query is a development post itself:
@@ -52,12 +52,17 @@ The script stops before any timing if one of these fails:
 
 ## RAG-04 readiness
 
-PR #36 added semantic near-duplicate detection, but the full-corpus semantic scan is **not finalized**: cosine
-0.95 missed 6 of 49 reviewed duplicates and the threshold still needs independent validation
-(`docs/data/semantic_deduplication.md`). `data-combined-v2` was prepared without the semantic scan
-(`semantic_near_duplicate_scan: not_run`), so the index used here is a **preliminary development index**,
-not final and not evaluation-safe. The report states this in `readiness`; the script never marks an index
-evaluation-safe. The timings do not depend on this, but retrieval results may still contain near-duplicates.
+The RAG-04 decision is now final (PR #63): cosine-only semantic deduplication at 0.95, a completed full-corpus
+scan, and a leakage-guarded RAG-02 index of 11,925 posts built with the verified semantic selection audit. The
+report's `readiness` field marks an index **evaluation-safe only** when its export has
+`semantic_near_duplicate_scan: completed` and the index was built and opened with that audit
+(`index_purpose: evaluation_guarded`). Any other index is reported as a preliminary development index.
+
+The measured run below used the earlier preliminary index from `data-combined-v2`
+(`semantic_near_duplicate_scan: not_run`, 11,934 posts), so its report says `evaluation_safe: false`. The timings
+do not depend on this; for later RAG work, use the guarded index (command below).
+
+Opening any real on-disk index needs the RAG-02 checksum fix (PR #64): merge it first, then rebase this branch.
 
 ## How to run
 
@@ -68,11 +73,21 @@ Local, with a GPU and the export already in `artifacts/data-combined-v2`:
 
 ```sh
 uv sync --group index --group rag
-uv run python scripts/build_index.py --prepared-dir artifacts/data-combined-v2
-uv run python scripts/rag_latency_check.py \
+# --no-sync keeps the index and rag groups (plain `uv run` re-syncs to the default groups)
+uv run --no-sync python scripts/build_index.py --prepared-dir artifacts/data-combined-v2
+uv run --no-sync python scripts/rag_latency_check.py \
   --prepared-dir artifacts/data-combined-v2 \
   --output-dir artifacts/rag-05/latency-t4 \
   --sample-size 50 --warmup 3 --examples 3
+```
+
+With the leakage-guarded index, pass the semantic export and its audit (the same ones used to build it):
+
+```sh
+uv run --no-sync python scripts/rag_latency_check.py \
+  --prepared-dir artifacts/data-semantic \
+  --semantic-audit artifacts/golden-semantic/semantic_selection_audit.json \
+  --output-dir artifacts/rag-05/latency-guarded
 ```
 
 Use the same `--seed` / `--max-per-top-verdict` as the index build if you changed them. `--device cpu` works but
@@ -142,12 +157,15 @@ The full dense and reranked lists for all 50 queries are in `per_query.jsonl` (G
 ## Tests
 
 ```sh
-uv run pytest tests/unit/test_rag_reranker.py
+uv run --group index pytest tests/unit/test_rag_reranker.py tests/unit/test_rag_latency_script.py
 uv run ruff check .
 ```
 
-Stubs only (no model or GPU): reranker ordering, ties, `top_k`, pair format and score validation; per-stage
-timing with a fake clock; median/p95; seeded query sampling; index setting checks; readiness.
+Stubs only (no model or GPU): reranker ordering, ties, `top_k`, pair format, token cap and score validation;
+config validation; model loading with fake `torch` / `sentence_transformers` (device and dtype choice); per-stage
+timing with a fake clock, including an empty index; median/p95; seeded query sampling; index setting checks;
+readiness; and the CLI checks (sample size, non-empty output folder, Golden overlap, `--semantic-audit`
+forwarding, GPU memory only on CUDA).
 
 ## Limitations
 
@@ -155,4 +173,4 @@ timing with a fake clock; median/p95; seeded query sampling; index setting check
 - Queries are development posts, not neutralized narratives; real queries will be shorter.
 - Retrieval relevance is not evaluated here (Section 3.9 development annotation is Week 10).
 - The ~30-second end-to-end goal is a target to evaluate; this check covers retrieval and reranking only.
-- The index is preliminary until the RAG-04 semantic scan is validated and completed.
+- The measured index was the preliminary one; later measurements should use the leakage-guarded index.
