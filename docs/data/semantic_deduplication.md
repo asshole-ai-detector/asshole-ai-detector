@@ -27,7 +27,7 @@ This means:
 | Rule | Implementation |
 | --- | --- |
 | Similarity | Dot product of unit-length vectors from `Embedder.embed_documents` (`title + "\n" + text`) |
-| Threshold | `splits.near_duplicate_cosine_threshold` in `configs/default.yaml` (initial 0.95); a pair counts when similarity ≥ threshold |
+| Threshold | `splits.near_duplicate_cosine_threshold` in `configs/default.yaml` (frozen at 0.95, Option B); a pair counts when similarity ≥ threshold |
 | Groups | Posts connected by similar pairs, including through other members (`transitive_semantic_duplicate`) |
 | Kept record | Same tie-break as DATA-04 exact deduplication: original provider test posts first, then the smallest post ID, independent of input order. This is only a deterministic tie-break: with `combined_stratified`, Golden and development records come from both provider partitions. The Golden → development → RAG priority is guaranteed because the step runs before splitting, so each group has a single record when partitions are assigned |
 | Leakage check | After splitting, no detected pair may have both posts in the retained partitions (held-out, development, retrieval); otherwise preprocessing fails |
@@ -74,18 +74,19 @@ Threshold-validation pairs use only preliminary development narratives, without 
 GPU recommended for step 4 (for example Colab with a T4); steps 1–3 embed only the 500 development posts.
 
 ```bash
-uv sync --group data --group rag
+uv sync --frozen --group data --group rag
+# --no-sync keeps the data and rag groups (plain `uv run` re-syncs to default groups)
 # Unfiltered data for validation
-uv run python scripts/prepare_data.py --output-dir artifacts/data-exact
+uv run --no-sync python scripts/prepare_data.py --output-dir artifacts/data-exact
 # 1. Candidate pairs (private file)
-uv run python scripts/validate_semantic_threshold.py candidates --data-dir artifacts/data-exact --review artifacts/semantic_review.json
+uv run --no-sync python scripts/validate_semantic_threshold.py candidates --data-dir artifacts/data-exact --review artifacts/semantic_review.json
 # 2. Label every pair in artifacts/semantic_review.json
 # 3. Evaluate
-uv run python scripts/validate_semantic_threshold.py evaluate --data-dir artifacts/data-exact --review artifacts/semantic_review.json
+uv run --no-sync python scripts/validate_semantic_threshold.py evaluate --data-dir artifacts/data-exact --review artifacts/semantic_review.json
 # 4. Final preprocessing with the chosen threshold
-uv run python scripts/prepare_data.py --semantic-dedup --output-dir artifacts/data-semantic
+uv run --no-sync python scripts/prepare_data.py --semantic-dedup --output-dir artifacts/data-semantic
 # 5. Guarded Golden handoff (repeat --tuning-dir for every earlier development run)
-uv run python scripts/select_semantic_golden.py --data-dir artifacts/data-semantic --tuning-dir artifacts/data-exact --output-dir artifacts/golden-semantic
+uv run --no-sync python scripts/select_semantic_golden.py --data-dir artifacts/data-semantic --tuning-dir artifacts/data-exact --output-dir artifacts/golden-semantic
 ```
 
 ## Historical development exclusions and semantic audit
@@ -138,8 +139,8 @@ Use the audited RAG-02 build path **after** producing
 `semantic_selection_audit.json` with `select_semantic_golden.py`:
 
 ```bash
-uv sync --group index --group rag
-uv run python scripts/build_index.py \
+uv sync --frozen --group index --group rag
+uv run --no-sync python scripts/build_index.py \
   --prepared-dir artifacts/data-semantic \
   --semantic-audit artifacts/golden-semantic/semantic_selection_audit.json
 ```
@@ -163,7 +164,7 @@ Real-data threshold validation was run on **90 human-reviewed development pairs*
 
 | Item | Value |
 | --- | --- |
-| Embedding model / initial cosine threshold | `Qwen/Qwen3-Embedding-0.6B` / `0.95` (initial) |
+| Embedding model / cosine threshold | `Qwen/Qwen3-Embedding-0.6B` / `0.95` (frozen, Option B) |
 | Reviewed development pairs (revised) | 90 (`49` duplicate / `41` not duplicate; initial review `51` / `39`) |
 | Cosine-only baseline (`0.95`) outcomes | `TP=43`, `FP=0`, `FN=6`, `TN=41` — recall `87.76%` (`0.8776`), precision `100.0%` (`1.0`), non-duplicate FPR `0.0%` (`0.0`) |
 | Missed duplicates / flagged non-duplicates (`0.95`) | `6` missed duplicates / `0` flagged non-duplicates |
@@ -173,16 +174,17 @@ Real-data threshold validation was run on **90 human-reviewed development pairs*
 | Near-duplicates removed in full-corpus preprocessing | `1` pair at or above `0.95` (`qi3zyx` removed as duplicate of `knnega` at cosine `0.967238`; see finalized run below) |
 | Decision | Proceed with **Option B** (cosine-only deduplication at `0.95` in `configs/default.yaml`, `Closes #25`). Retain the pinned `Qwen/Qwen3-Reranker-0.6B` configuration (`e61197ed45024b0ed8a2d74b80b4d909f1255473`) as documented exploratory future work. |
 
-> **Exploratory caveat:** The reviewed 90-pair development sample has already influenced the experiment. Choosing a threshold here is tuning, not independent validation. Re-label and evaluate a fresh development sample before production use.
+> **Exploratory caveat (two-stage verifier only):** The reviewed 90-pair development sample has already influenced the reranker verifier experiment and its in-sample cutoff (`0.7832710444927217`), which is tuning rather than independent validation. Re-label and evaluate a fresh development sample before ever adopting the two-stage verifier in production; this caveat does not apply to the finalized Option B cosine-only `0.95` threshold.
 
 ## Finalized Production Decision & Full-Corpus Run (Issue #25)
 
 - **Decision (Option B):** Frozen at cosine-only deduplication (`threshold: 0.95`) using `Qwen/Qwen3-Embedding-0.6B` (`97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`, 1024-dim, 700 head / 324 tail tokens). On the 90 annotated development pairs, this configuration achieved `87.76%` recall and `0.0%` false positives; the two-stage `Qwen3-Reranker-0.6B` verifier remains documented above as exploratory future work.
 - **Full-Corpus Run (`MattBoraske/reddit-AITA-submissions-and-comments-multiclass` @ `84c229ffd926e8efaa1828a5d3803f29231f2d0e`, seed `42`):**
-  - Raw $\rightarrow$ accepted: `50,000` $\rightarrow$ `47,773` (`2,227` rejected, `0` exact duplicates)
-  - Semantic dedup ($\ge 0.95$): `47,773` $\rightarrow$ `47,772` unique (`1` duplicate pair: `qi3zyx` removed as duplicate of `knnega` at cosine `0.967238`)
+  - Raw → accepted: `50,000` → `47,773` (`2,227` rejected, `0` exact duplicates)
+  - Semantic dedup (≥ 0.95): `47,773` → `47,772` unique (`1` duplicate pair: `qi3zyx` removed as duplicate of `knnega` at cosine `0.967238`)
   - Final manifest ID: `3d9a3091c8019a025a59d0ca1651ab22f0e6a41538fd6c6f57b059190d18d8f0` (`final_corpus_sha256: 2f03b9edf2544eca8580b38760cbf959b082a3c38f19db3300cb37ddbfa43761`)
   - Partition sizes & leakage check: `held_out`: `800` · `development`: `500` · `retrieval`: `46,472` · `unused_test`: `0` (`0` cross-partition or within-partition duplicate pairs)
 - **Downstream Guarded Handoffs:**
   - **Golden Selection (`select_semantic_golden.py`):** Excluded all `500` development IDs from tuning manifest `5506faef3debe7fa2d49f26b31b3e886c396727118a8bb2bce124f3de89c1c8e` (`inventory_id: 339e45361e35342308de809064e66d1c8616ba16c8e0c80880384153d915e60e`) and selected `180/180` automated candidates (`40` NTA, `40` YTA, `40` ESH, `40` NAH, `20` disputed; `20` `missing_context` reserved for manual nomination) with verified `semantic_selection_audit.json` (`audit_id: 3c3c8ba40ea90cd2dd592433ccc75211c621cff1ae103e6723982246807f5e66`).
+  - **RAG-02 Guarded Index (`build_index.py`):** Built and verified the leakage-guarded index against manifest `3d9a3091…` and audit `3c3c8ba4…` (`build_id: becba8ae04ff6e98ad81b977fc5d6f76ec183650279e34c1243f5f02013e7b84`, `11,925` indexed cases: `5,000` NTA, `5,000` YTA, `1,112` NAH, `813` ESH; `144` historical development IDs excluded from retrieval).
   - **CLF-01 Overlap Filtering (`prepare_classifier_data.py`):** Re-verified Scruples against manifest `3d9a3091…`, rejecting `50` overlapping records (`37` train, `9` validation, `4` test) and exporting `29,875` clean rows (`24,901` train / `2,485` validation / `2,489` test).
