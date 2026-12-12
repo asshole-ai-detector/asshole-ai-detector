@@ -64,6 +64,13 @@ rag:
   embedding_query_instruction: Given a description of an interpersonal conflict, retrieve similar conflicts
   embedding_batch_size: 32
   reranker_model: Qwen/Qwen3-Reranker-0.6B
+  # Same pinned commit as the RAG-04 pair-verifier experiment.
+  reranker_revision: e61197ed45024b0ed8a2d74b80b4d909f1255473
+  # Reranking instruction from Section 3.5, step 3.
+  reranker_instruction: Given a description of an interpersonal conflict, judge whether the candidate describes a similar conflict
+  # Query and post are each capped at 1,024 tokens (RAG-01); the rest fits the instruction template.
+  reranker_max_length: 2304
+  reranker_batch_size: 8
   embedding_dimensions: 1024
   index_max_posts: 20000
   max_per_top_verdict: 5000
