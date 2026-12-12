@@ -14,10 +14,14 @@ from asshole_ai_detector.classifier.data import (
     text_fingerprint,
 )
 from asshole_ai_detector.classifier.training import (
+    DEFAULT_CONFIG_PATH,
     LABEL2ID,
     LABELS,
+    LOSS_WEIGHTINGS,
     TrainingConfig,
     collate_batch,
+    compute_class_weights,
+    create_linear_warmup_scheduler,
     create_model,
     inverse_sqrt_sample_weights,
     run_training,
@@ -138,11 +142,28 @@ def read_prepared_manifest(
     }
 
 
+def resolve_device(requested: str, torch_module: Any) -> str:
+    """Resolve ``auto``/``cuda``/``cpu`` device with fail-fast CUDA check."""
+    if requested == "auto":
+        return "cuda" if torch_module.cuda.is_available() else "cpu"
+    if requested.startswith("cuda") and not torch_module.cuda.is_available():
+        raise RuntimeError(
+            "CUDA not detected. Pass --device cpu or attach a GPU runtime."
+        )
+    return requested
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Fine-tune a five-class RoBERTa"
+        description="Fine-tune a five-class RoBERTa verdict classifier"
     )
 
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG_PATH,
+        help="Path to YAML config (defaults to configs/default.yaml)",
+    )
     parser.add_argument(
         "--train-jsonl",
         type=Path,
@@ -158,11 +179,21 @@ def main() -> None:
         type=Path,
         default=Path("artifacts/classifier/roberta-initial"),
     )
-    parser.add_argument("--epochs", type=int, default=3)
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--learning-rate", type=float, default=2e-5)
-    parser.add_argument("--max-length", type=int, default=512)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--model-name", type=str, default=None)
+    parser.add_argument("--model-revision", type=str, default=None)
+    parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--learning-rate", type=float, default=None)
+    parser.add_argument("--max-length", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--weight-decay", type=float, default=None)
+    parser.add_argument("--warmup-ratio", type=float, default=None)
+    parser.add_argument(
+        "--max-grad-norm",
+        type=float,
+        default=None,
+        help="Gradient clipping norm (pass 0 to disable clipping)",
+    )
 
     parser.add_argument(
         "--prepared-data-dir",
@@ -176,10 +207,22 @@ def main() -> None:
         help="Training sampling strategy",
     )
     parser.add_argument(
+        "--loss-weighting",
+        choices=LOSS_WEIGHTINGS,
+        default=None,
+        help="Class-weighted cross-entropy loss strategy",
+    )
+    parser.add_argument(
         "--selection-metric",
         choices=("val_macro_f1_moral", "val_macro_f1_all"),
-        default="val_macro_f1_moral",
-        help="Best-checkpoint metric (default: 4-class moral macro-F1)",
+        default=None,
+        help="Best-checkpoint metric (default from config: val_macro_f1_moral)",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Device to train on: auto, cuda, cuda:N, or cpu",
     )
     parser.add_argument(
         "--allow-unchecked-aita-overlap",
@@ -189,19 +232,54 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    defaults = TrainingConfig.from_yaml(args.config)
+    max_grad_norm: float | None
+    if args.max_grad_norm is None:
+        max_grad_norm = defaults.max_grad_norm
+    elif args.max_grad_norm == 0:
+        max_grad_norm = None
+    else:
+        max_grad_norm = args.max_grad_norm
+
+    config = TrainingConfig(
+        model_name=defaults.model_name if args.model_name is None else args.model_name,
+        model_revision=(
+            defaults.model_revision
+            if args.model_revision is None
+            else args.model_revision
+        ),
+        epochs=defaults.epochs if args.epochs is None else args.epochs,
+        batch_size=defaults.batch_size if args.batch_size is None else args.batch_size,
+        learning_rate=(
+            defaults.learning_rate
+            if args.learning_rate is None
+            else args.learning_rate
+        ),
+        max_length=defaults.max_length if args.max_length is None else args.max_length,
+        seed=defaults.seed if args.seed is None else args.seed,
+        selection_metric=(
+            defaults.selection_metric
+            if args.selection_metric is None
+            else args.selection_metric
+        ),
+        weight_decay=(
+            defaults.weight_decay if args.weight_decay is None else args.weight_decay
+        ),
+        warmup_ratio=(
+            defaults.warmup_ratio if args.warmup_ratio is None else args.warmup_ratio
+        ),
+        max_grad_norm=max_grad_norm,
+        loss_weighting=(
+            defaults.loss_weighting
+            if args.loss_weighting is None
+            else args.loss_weighting
+        ),
+    )
+
     import torch
     import transformers
     from torch.utils.data import DataLoader, WeightedRandomSampler
     from transformers import AutoTokenizer
-
-    config = TrainingConfig(
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-        learning_rate=args.learning_rate,
-        max_length=args.max_length,
-        seed=args.seed,
-        selection_metric=args.selection_metric,
-    )
 
     if args.prepared_data_dir is not None:
         if args.train_jsonl or args.val_jsonl:
@@ -247,10 +325,14 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(config.seed)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = resolve_device(args.device, torch)
 
+    tokenizer_kwargs: dict[str, Any] = {}
+    if config.model_revision is not None:
+        tokenizer_kwargs["revision"] = config.model_revision
     tokenizer = AutoTokenizer.from_pretrained(
-        config.model_name
+        config.model_name,
+        **tokenizer_kwargs,
     )
     model = create_model(config).to(device)
 
@@ -289,9 +371,28 @@ def main() -> None:
         collate_fn=collator,
     )
 
+    class_weight_values: list[float] | None = None
+    class_weight_tensor: Any = None
+    if config.loss_weighting != "none":
+        class_weight_values = compute_class_weights(
+            train_records, strategy=config.loss_weighting
+        )
+        class_weight_tensor = torch.tensor(
+            class_weight_values,
+            dtype=torch.float32,
+            device=device,
+        )
+
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=config.learning_rate,
+        weight_decay=config.weight_decay,
+    )
+    total_steps = max(1, len(train_loader) * config.epochs)
+    scheduler = create_linear_warmup_scheduler(
+        optimizer,
+        total_steps=total_steps,
+        warmup_ratio=config.warmup_ratio,
     )
 
     print(
@@ -316,6 +417,7 @@ def main() -> None:
         print(f"{name} distribution: {distribution}")
 
     run_info = {
+        "config_path": str(args.config),
         "train_sha256": sha256_file(train_path),
         "val_sha256": sha256_file(val_path),
         "train_count": len(train_records),
@@ -325,15 +427,20 @@ def main() -> None:
         "device": device,
         "gpu": (
             torch.cuda.get_device_name(0)
-            if device == "cuda"
+            if device.startswith("cuda")
             else None
         ),
         "model_revision": getattr(
             model.config,
             "_commit_hash",
-            None,
+            config.model_revision,
         ),
         "sampling_strategy": args.sampling,
+        "loss_weighting": config.loss_weighting,
+        "class_weights": class_weight_values,
+        "weight_decay": config.weight_decay,
+        "warmup_ratio": config.warmup_ratio,
+        "max_grad_norm": config.max_grad_norm,
         "selection_metric": config.selection_metric,
         **provenance,
     }
@@ -348,6 +455,9 @@ def main() -> None:
         config=config,
         output_dir=args.output_dir,
         run_info=run_info,
+        class_weights=class_weight_tensor,
+        scheduler=scheduler,
+        max_grad_norm=config.max_grad_norm,
     )
 
     print(

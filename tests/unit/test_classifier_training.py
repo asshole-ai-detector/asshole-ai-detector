@@ -510,3 +510,89 @@ def test_history_is_saved_after_each_epoch(monkeypatch, tmp_path):
 
     saved = json.loads((tmp_path / "history.json").read_text(encoding="utf-8"))
     assert [row["epoch"] for row in saved] == [1]
+
+
+# CLF-03 controlled 512-token training additions -----------------------------------
+
+
+def test_training_config_reads_default_yaml_and_validates_new_fields():
+    cfg = TrainingConfig.from_yaml()
+    assert cfg.model_name == "roberta-base"
+    assert cfg.max_length == 512
+    assert cfg.selection_metric == "val_macro_f1_moral"
+    assert cfg.weight_decay == pytest.approx(0.01)
+    assert cfg.warmup_ratio == pytest.approx(0.1)
+    assert cfg.max_grad_norm == pytest.approx(1.0)
+
+    for bad in (
+        {"max_length": True},
+        {"batch_size": True},
+        {"epochs": True},
+        {"seed": True},
+        {"weight_decay": -0.1},
+        {"warmup_ratio": 1.0},
+        {"max_grad_norm": 0.0},
+        {"loss_weighting": "bogus"},
+        {"model_revision": "main"},
+    ):
+        with pytest.raises(ValueError):
+            TrainingConfig(**bad)
+
+
+def test_compute_class_weights_favors_minority_and_normalizes_mean():
+    records = [
+        {"text": "a", "label": "NTA"},
+        {"text": "b", "label": "NTA"},
+        {"text": "c", "label": "NTA"},
+        {"text": "d", "label": "NTA"},
+        {"text": "e", "label": "INFO"},
+    ]
+    inv_sqrt = training.compute_class_weights(records, strategy="inverse-sqrt")
+    inv_freq = training.compute_class_weights(records, strategy="inverse-freq")
+
+    # Present classes are NTA (0) and INFO (4); absent classes get 0.0.
+    assert inv_sqrt[4] == pytest.approx(2.0 * inv_sqrt[0])
+    assert inv_freq[4] == pytest.approx(4.0 * inv_freq[0])
+    assert (inv_sqrt[0] + inv_sqrt[4]) / 2 == pytest.approx(1.0)
+    assert inv_sqrt[1] == inv_sqrt[2] == inv_sqrt[3] == 0.0
+
+
+def test_train_one_epoch_applies_weighted_loss_grad_clip_and_scheduler(monkeypatch):
+    recorded: dict[str, object] = {}
+    weighted_loss = Mock()
+    weighted_loss.item.return_value = 0.75
+
+    torch_mod = ModuleType("torch")
+    torch_mod.nn = SimpleNamespace(
+        functional=SimpleNamespace(
+            cross_entropy=lambda logits, labels, weight: (
+                recorded.update(weight=weight) or weighted_loss
+            )
+        ),
+        utils=SimpleNamespace(
+            clip_grad_norm_=lambda params, max_norm: recorded.update(max_norm=max_norm)
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+
+    model = Mock(return_value=SimpleNamespace(logits="raw-logits", loss=Mock()))
+    model.parameters.return_value = ["p"]
+    optimizer = Mock()
+    scheduler = Mock()
+
+    avg_loss = train_one_epoch(
+        model,
+        [{"labels": FakeTensor([0, 4])}],
+        optimizer,
+        "cpu",
+        class_weights="weights-tensor",
+        scheduler=scheduler,
+        max_grad_norm=1.0,
+    )
+
+    assert avg_loss == pytest.approx(0.75)
+    assert recorded == {"weight": "weights-tensor", "max_norm": 1.0}
+    weighted_loss.backward.assert_called_once()
+    optimizer.step.assert_called_once()
+    scheduler.step.assert_called_once()
+

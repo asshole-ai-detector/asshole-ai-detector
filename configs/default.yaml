@@ -87,8 +87,17 @@ rag:
 
 classifier:
   model_family: roberta-base
+  model_revision: null  # pin 40-char commit SHA once verified on training runtime
   labels: [NTA, YTA, ESH, NAH, INFO]
   tokenizer_max_length: 512
+  learning_rate: 2.0e-5
+  batch_size: 8
+  epochs: 3
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  max_grad_norm: 1.0
+  selection_metric: val_macro_f1_moral
+  calibration_bins: 10
   t_info: null
 
 agent:
