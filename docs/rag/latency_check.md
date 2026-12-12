@@ -88,33 +88,56 @@ Outputs (Git-ignored, IDs and scores only, no story text):
 
 ## Results
 
-_Not run yet. Fill in from `latency_report.json` after the Colab run; do not estimate values._
+Run on 2026-12-10 with `notebooks/rag_latency_check.ipynb` (50 measured queries, 3 warm-up, seed 42).
 
 | Measurement | Result |
 | --- | --- |
-| Hardware / runtime | |
-| Index | build ID, indexed cases, `semantic_near_duplicate_scan` |
-| Model load (embedding / reranker) / index open and verify | |
-| GPU memory after loading both models / peak during queries | |
-| Sample / warm-up / failures | 50 development queries / 3 / |
+| Hardware / runtime | Google Colab, NVIDIA Tesla T4 (14.9 GB), 2 CPUs; Python 3.13.18, torch 2.14.1+cu130, transformers 5.24.1, sentence-transformers 6.3.0, chromadb 1.5.9 |
+| Index | Preliminary RAG-02 build `fa4e452d…`, 11,934 posts (NTA 5,000, YTA 5,000, NAH 1,120, ESH 814), split manifest `5506faef…` (`combined_stratified`), cosine; `semantic_near_duplicate_scan: not_run` |
+| Model load (embedding / reranker) | 11.0 s / 13.6 s (one-time, at startup) |
+| Index open and full verification | 21.4 s (one-time, at startup) |
+| GPU memory after loading both models | 2.27 GB allocated (about 1.1 GB per model in fp16) |
+| GPU memory peak during queries | 2.63 GB allocated / 3.41 GB reserved |
+| Sample / warm-up / failures | 50 development queries / 3 / 0 |
 
-| Stage | Median (s) | p95 (s) |
-| --- | --- | --- |
-| Query embedding | | |
-| Dense search (Chroma + case store) | | |
-| Reranking (30 pairs) | | |
-| Total retrieval + rerank | | |
+| Stage | Median (s) | p95 (s) | Min (s) | Max (s) |
+| --- | --- | --- | --- | --- |
+| Query embedding | 0.059 | 0.079 | 0.044 | 0.082 |
+| Dense search (Chroma + case store) | 0.011 | 0.014 | 0.010 | 0.017 |
+| Reranking (30 pairs) | 3.758 | 5.058 | 2.161 | 5.421 |
+| **Total retrieval + rerank** | **3.827** | **5.145** | 2.218 | 5.514 |
 
 ### Example
 
-One development query (post ID only), top 5 after reranking:
+Development query `ebmzdu` (post ID only), top 5 after reranking:
 
-| Rank | Post ID | Reranker score | Dense rank | Cosine distance | Top verdict |
-| --- | --- | --- | --- | --- | --- |
-| | | | | | |
+| Rank | Post ID | Reranker score | Dense rank | Cosine distance | Top verdict | Consensus |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `ulrzx7` | 0.9904 | 29 | 0.3331 | ESH | DISPUTED |
+| 2 | `whu2tv` | 0.9674 | 18 | 0.3233 | YTA | YTA |
+| 3 | `s6bqba` | 0.9124 | 5 | 0.3062 | NTA | DISPUTED |
+| 4 | `ywwa6l` | 0.9047 | 7 | 0.3100 | YTA | YTA |
+| 5 | `km94bt` | 0.8872 | 12 | 0.3189 | NTA | DISPUTED |
 
-**Observations:** _to fill after the run (for example, how much reranking changes the dense order, and how the
-total compares with the "few seconds" budget of Section 3.8)._
+The full dense and reranked lists for all 50 queries are in `per_query.jsonl` (Git-ignored).
+
+**Observations:**
+
+- Retrieval with reranking takes 3.8 s median and 5.1 s at p95, within the "few seconds" planned in Section 3.8.
+  At p95 it uses about 17% of the ~30 s end-to-end target, which remains to be evaluated with the full agent.
+- Reranking is about 98% of the time. Query embedding (59 ms) and Chroma search with case lookup (11 ms) are
+  negligible at this index size. Queries here are full posts; shorter neutralized narratives should make
+  reranking faster.
+- Both models fit together in about 2.3 GB of GPU memory (peak 3.4 GB reserved), consistent with the ~1.2 GB
+  per model in Section 3.8, leaving room for the generator and the classifier on a T4.
+- Startup costs (about 25 s to load the models, 21 s to open and verify the index) are paid once per process,
+  so the MCP server should load them once and keep them open.
+- Reranking changes the dense order a lot: in the three printed examples, the reranker's first choice was dense
+  rank 1, 1 and 29. Score levels also vary by query: one query's best score was 0.27, below the initial 0.5
+  retry threshold, while another had 15 posts above 0.93. These are observations only; relevance and the
+  threshold are evaluated on annotated development data in Week 10.
+- A leakage-guarded RAG-02 index (11,925 posts) was published after this run; these timings use the
+  preliminary build. Latency should be very similar, but the guarded index is the one to use from now on.
 
 ## Tests
 
