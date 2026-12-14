@@ -270,11 +270,26 @@ fingerprint, sample and settings), so they are not repeated.
 Colab secret), sent in a header and never written to files or logs. Temperature 0 approximates greedy decoding.
 `gemini-3.8-flash` always thinks internally (lowest level `low`); thinking tokens count toward
 `maxOutputTokens`, so the API limit is 8,192 instead of the local models' 512 new tokens. API latency includes the
-network and any rate-limit backoff, so it is not comparable to local GPU latency. On the free tier, Google may use
+network and any rate-limit backoff, so it is not comparable to local GPU latency.
+
+**Free tier.** The first attempt hit HTTP 429 (too many requests) after about 30 stories, and answers took
+35–115 s including retries. The run therefore uses:
+
+- pacing: at least `min_interval_seconds` (12 s, 5 requests per minute; set it from the project's limits in AI
+  Studio) between request starts. The wait is between stories, not inside a story's latency;
+- waits as long as the API asks on a per-minute 429 (`Retry-After` or `retryDelay`), up to 8 attempts;
+- a daily-quota 429 stops the run at once (exit code 3) without counting the story as failed;
+- every finished story is saved in `<output>.progress/`; rerunning the same command after the quota resets
+  continues where it stopped. Stories with an API error are tried again; valid and invalid answers are kept.
+
+API errors are logged by kind (`RateLimitError`, `ServerError`, `RequestError`, `TimeoutError`) instead of a
+generic `RuntimeError`. The number of resumed stories is recorded in `run_config.json`. On the free tier, Google may use
 submitted content to improve its products; only public development posts are sent (no Golden data, no user stories).
 
-**Gemma 3 precision.** The T4 has no fast bfloat16, so Gemma runs in float16 like the other models. Gemma 3 can
-overflow in float16; if its run has many invalid or empty answers, rerun with `--dtype bfloat16` and record it.
+**Gemma 3 precision.** Gemma runs in **bfloat16**; the other local models run in float16. In float16 on a T4,
+Gemma 3 returned an empty answer on 3 of 3 test stories (about 73 s each, generating to the token limit twice);
+in bfloat16 all 3 were valid (median 10.3 s). The T4 has no fast bfloat16, which can make Gemma slower; this
+precision difference is recorded with its latency and matters for the 30 s rule.
 
 ## Direct-baseline comparison
 
@@ -382,7 +397,8 @@ finished steps. Prerequisites: accept the Gemma and Llama licences on Hugging Fa
 ```sh
 # Direct baseline (Gemma, Llama, Gemini); Qwen runs come from LLM-02
 python scripts/run_llm_baseline.py --prepared-dir artifacts/data-combined-v2 --output-dir OUT/baseline/gemma-3-4b \
-  --issue LLM-03 --model google/gemma-3-4b-it --revision 093f9f388b31de276ce2de164bdc2081324b9767
+  --issue LLM-03 --model google/gemma-3-4b-it --revision 093f9f388b31de276ce2de164bdc2081324b9767 \
+  --dtype bfloat16
 python scripts/run_llm_baseline.py --prepared-dir artifacts/data-combined-v2 --output-dir OUT/baseline/llama-3.2-3b \
   --issue LLM-03 --model meta-llama/Llama-3.2-3B-Instruct --revision 0cb88a4f764b7a12671c53f0838cd831a0843b95
 python scripts/run_llm_baseline.py --prepared-dir artifacts/data-combined-v2 --output-dir OUT/baseline/gemini-3.8-flash \

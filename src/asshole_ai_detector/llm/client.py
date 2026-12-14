@@ -210,6 +210,31 @@ class TransformersChatClient:
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 _RETRY_STATUS = (429, 500, 503)
+REQUEST_TIMEOUT_SECONDS = 300  # thinking requests can take minutes on the free tier
+MAX_RETRY_WAIT_SECONDS = 120.0
+
+
+class ApiError(RuntimeError):
+    """An API request failed; the class name shows the kind of failure in run logs."""
+
+
+class RateLimitError(ApiError):
+    """HTTP 429 that did not clear after the allowed retries."""
+
+
+class ServerError(ApiError):
+    """HTTP 5xx that did not clear after the allowed retries."""
+
+
+class RequestError(ApiError):
+    """Any other HTTP error (bad request, key or model not allowed, ...)."""
+
+
+class QuotaExhausted(ApiError):
+    """A daily quota is used up: stop the run and resume it later.
+
+    Raised immediately (no retries), and never recorded as a story failure.
+    """
 
 
 def _post_json(url: str, body: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
@@ -219,8 +244,34 @@ def _post_json(url: str, body: dict[str, Any], headers: dict[str, str]) -> dict[
         headers={"Content-Type": "application/json", **headers},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=120) as response:
+    with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def _error_details(error: urllib.error.HTTPError) -> tuple[float | None, bool]:
+    """Suggested wait in seconds and whether a per-day quota is exhausted.
+
+    Uses the Retry-After header or the ``retryDelay`` (for example "37s") and
+    quota IDs in Google's error body. Unknown formats give (None, False).
+    """
+    wait = None
+    header = error.headers.get("Retry-After") if error.headers else None
+    if header and str(header).strip().isdigit():
+        wait = float(header)
+    try:
+        payload = json.loads(error.read().decode("utf-8"))
+    except (OSError, ValueError, AttributeError):
+        return wait, False
+    details = (payload.get("error") or {}).get("details") or []
+    per_day = False
+    for detail in details:
+        delay = str(detail.get("retryDelay", ""))
+        if wait is None and re.fullmatch(r"\d+(\.\d+)?s", delay):
+            wait = float(delay[:-1])
+        for violation in detail.get("violations") or []:
+            if "PerDay" in str(violation.get("quotaId", "")):
+                per_day = True
+    return wait, per_day
 
 
 class GeminiChatClient:
@@ -238,7 +289,7 @@ class GeminiChatClient:
         spec: ApiModelSpec,
         *,
         api_key_env: str = "GEMINI_API_KEY",
-        max_attempts: int = 5,
+        max_attempts: int = 8,
         post: Callable[[str, dict[str, Any], dict[str, str]], dict[str, Any]] = _post_json,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -291,24 +342,31 @@ class GeminiChatClient:
                 response = self._post(url, body, {"x-goog-api-key": self._key})
                 break
             except urllib.error.HTTPError as error:
-                if error.code not in _RETRY_STATUS or attempt == self.max_attempts:
-                    # The message never contains the key (it is sent in a header).
-                    raise RuntimeError(f"Gemini API HTTP {error.code}") from None
+                # Messages never contain the key (it is sent in a header).
+                wait, per_day = _error_details(error)
+                if error.code == 429 and per_day:
+                    raise QuotaExhausted("Gemini API daily quota exhausted (HTTP 429)") from None
+                if error.code not in _RETRY_STATUS:
+                    raise RequestError(f"Gemini API HTTP {error.code}") from None
+                if attempt == self.max_attempts:
+                    kind = RateLimitError if error.code == 429 else ServerError
+                    raise kind(f"Gemini API HTTP {error.code} after {attempt} attempts") from None
                 self.http_retries += 1
-                self._sleep(min(60.0, 2.0**attempt))
+                # Wait as long as the API asks (per-minute limits), else back off.
+                self._sleep(min(MAX_RETRY_WAIT_SECONDS, wait or 2.0**attempt))
         version = response.get("modelVersion")
         if version:
             self.model_versions.add(str(version))
         candidates = response.get("candidates") or []
         if not candidates:
-            raise RuntimeError("Gemini API returned no candidates")
+            raise ApiError("Gemini API returned no candidates")
         parts = (candidates[0].get("content") or {}).get("parts") or []
         text = "".join(
             part.get("text", "") for part in parts if not part.get("thought", False)
         )
         if not text:
             reason = candidates[0].get("finishReason", "unknown")
-            raise RuntimeError(f"Gemini API returned no text (finishReason={reason})")
+            raise ApiError(f"Gemini API returned no text (finishReason={reason})")
         usage = response.get("usageMetadata") or {}
         self.thought_tokens += int(usage.get("thoughtsTokenCount") or 0)
         return Generation(

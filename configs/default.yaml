@@ -125,6 +125,8 @@ llm:
         revision: cdbee75f17c01a7cc42f958dc650907174af0554
       - model: google/gemma-3-4b-it  # gated: accept the licence on Hugging Face
         revision: 093f9f388b31de276ce2de164bdc2081324b9767
+        # float16 gave empty answers on a T4 (3 of 3 test stories); bfloat16 works.
+        dtype: bfloat16
       - model: meta-llama/Llama-3.2-3B-Instruct  # gated: accept the licence on Hugging Face
         revision: 0cb88a4f764b7a12671c53f0838cd831a0843b95
     baseline_slm:
@@ -136,6 +138,9 @@ llm:
       api_key_env: GEMINI_API_KEY  # Colab secret / environment only, never in Git
       thinking_level: low  # lowest level gemini-3.8-flash accepts; thinking cannot be turned off
       max_output_tokens: 8192  # includes thinking tokens
+      # Free tier: seconds between request starts (12 s = 5 requests per minute).
+      # Set it from the limits in AI Studio (Usage / Rate limits).
+      min_interval_seconds: 12
   # Section 5 selection rule; the reference is the current default.
   selection:
     reference_model: Qwen/Qwen3-4B-Instruct-2507

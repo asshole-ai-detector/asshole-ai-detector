@@ -9,6 +9,7 @@ outputs.jsonl (private raw answers) and summary.json.
 import argparse
 import json
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,7 +18,7 @@ import yaml
 from asshole_ai_detector.data.pipeline import load_prepared
 from asshole_ai_detector.llm.baseline import (
     OUTPUTS_FILE,
-    run_baseline,
+    run_with_progress,
     select_development_sample,
     write_run,
 )
@@ -26,6 +27,7 @@ from asshole_ai_detector.llm.client import (
     GeminiChatClient,
     GenerationSettings,
     ModelSpec,
+    QuotaExhausted,
     TransformersChatClient,
 )
 from asshole_ai_detector.llm.prompts import PROMPT_VERSION, prompt_fingerprint
@@ -92,6 +94,12 @@ def main() -> None:
     parser.add_argument("--dtype", choices=("float16", "bfloat16", "float32"), default=None)
     parser.add_argument("--quantization", choices=("none", "bnb-4bit"), default=None)
     parser.add_argument("--issue", default=None, help="Issue recorded in run_config.json")
+    parser.add_argument(
+        "--min-interval",
+        type=float,
+        default=None,
+        help="Seconds between request starts (API pacing); default from the config for the API",
+    )
 
     args = parser.parse_args()
 
@@ -124,15 +132,20 @@ def main() -> None:
         do_sample=options["do_sample"],
         seed=options["seed"],
     )
+    min_interval = args.min_interval or 0.0
     if args.provider == "gemini-api":
         api = settings_file["llm"]["comparison"]["api_baseline"]
         spec = api_spec(args.model or api["model"], api)
         client = GeminiChatClient(spec, api_key_env=api["api_key_env"])
+        if args.min_interval is None:
+            min_interval = float(api.get("min_interval_seconds", 0))
     else:
         spec = model_spec(
             args.model, args.revision, options, dtype=args.dtype, quantization=args.quantization
         )
         client = TransformersChatClient(spec)
+    if min_interval < 0:
+        parser.error("--min-interval must not be negative")
     started = datetime.now(UTC).isoformat()
 
     def progress(record) -> None:
@@ -141,9 +154,36 @@ def main() -> None:
             f"({record.latency_seconds:.1f}s)"
         )
 
-    records = run_baseline(
-        sample, client, settings, max_retries=options["max_retries"], on_record=progress
-    )
+    # Finished stories are saved next to the output folder, so a stopped run
+    # (disconnect, API quota) continues where it left off with the same command.
+    progress_dir = args.output_dir.with_name(args.output_dir.name + ".progress")
+    identity = {
+        "model": vars(spec),
+        "generation": settings.to_dict(),
+        "max_retries": options["max_retries"],
+        "prompt_sha256": prompt_fingerprint(),
+        "manifest_id": manifest.manifest_id,
+        "post_ids": [case.post_id for case in sample],
+    }
+    try:
+        records, reused = run_with_progress(
+            sample,
+            client,
+            settings,
+            progress_dir=progress_dir,
+            identity=identity,
+            max_retries=options["max_retries"],
+            min_interval_seconds=min_interval,
+            on_record=progress,
+        )
+    except QuotaExhausted as error:
+        print(
+            f"\nSTOPPED: {error}. Finished stories are saved in {progress_dir}; "
+            "run the same command again after the quota resets (midnight Pacific time)."
+        )
+        sys.exit(3)
+    if reused:
+        print(f"Reused {reused} stories saved by earlier sessions")
     config = {
         "issue": args.issue or ("LLM-02" if args.model is not None else "LLM-01"),
         "configuration": "direct_baseline",
@@ -163,6 +203,8 @@ def main() -> None:
             "post_ids": [case.post_id for case in sample],
         },
         "environment": client.environment(),
+        "min_interval_seconds": min_interval,
+        "stories_reused_from_earlier_sessions": reused,
         "git_commit": git_commit(),
         "started_at": started,
         "finished_at": datetime.now(UTC).isoformat(),

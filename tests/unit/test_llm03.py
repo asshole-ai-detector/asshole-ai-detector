@@ -3,6 +3,7 @@ rough multi-call timing and the default SLM selection rule. No model or network.
 
 import csv
 import io
+import json
 import runpy
 import sys
 import urllib.error
@@ -11,13 +12,21 @@ from pathlib import Path
 
 import pytest
 
-from asshole_ai_detector.llm.baseline import BaselineRecord, write_run
+from asshole_ai_detector.llm.baseline import (
+    BaselineRecord,
+    run_case,
+    run_with_progress,
+    write_run,
+)
 from asshole_ai_detector.llm.client import (
     ApiModelSpec,
     GeminiChatClient,
     Generation,
     GenerationSettings,
     ModelSpec,
+    QuotaExhausted,
+    RateLimitError,
+    RequestError,
 )
 from asshole_ai_detector.llm.comparison import attempted_metrics, compare_many
 from asshole_ai_detector.llm.prompts import PROMPT_VERSION, prompt_fingerprint
@@ -475,3 +484,132 @@ def test_csv_round_trip_of_review_sheet_is_supported(tmp_path):
         writer.writerows(rows)
     script = runpy.run_path(str(ROOT / "scripts/score_yta_review.py"), run_name="not_main")
     assert script["read_csv"](path)[0]["response_id"] == "R001"
+
+
+# Free-tier API handling (LLM-03 follow-up) ----------------------------------------
+
+
+def google_error(code, *, delay=None, per_day=False, retry_after=None):
+    detail = {}
+    if delay:
+        detail["retryDelay"] = delay
+    if per_day:
+        detail["violations"] = [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]
+    body = json.dumps({"error": {"code": code, "details": [detail]}}).encode()
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    return urllib.error.HTTPError("https://x", code, "error", headers, io.BytesIO(body))
+
+
+def scripted_post(*items):
+    items = list(items)
+
+    def post(url, body, headers):
+        item = items.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    return post
+
+
+def test_gemini_waits_as_long_as_the_api_asks(monkeypatch):
+    waits = []
+    monkeypatch.setenv("TEST_GEMINI_KEY", "secret-key")
+    client = GeminiChatClient(
+        ApiModelSpec("gemini-3.8-flash"),
+        api_key_env="TEST_GEMINI_KEY",
+        post=scripted_post(
+            google_error(429, delay="37s"), google_error(429, retry_after="5"), ok_response()
+        ),
+        sleep=waits.append,
+    )
+    client.generate(MESSAGES, SETTINGS)
+    assert waits == [37.0, 5.0]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (google_error(429, per_day=True), QuotaExhausted),
+        (google_error(400), RequestError),
+    ],
+)
+def test_gemini_stops_at_once_for_daily_quota_and_bad_requests(monkeypatch, error, expected):
+    client = gemini(monkeypatch, scripted_post(error))
+    with pytest.raises(expected):
+        client.generate(MESSAGES, SETTINGS)
+    assert client.http_retries == 0
+
+
+def test_gemini_rate_limit_after_all_attempts(monkeypatch):
+    client = gemini(monkeypatch, scripted_post(*[google_error(429)] * 3), max_attempts=3)
+    with pytest.raises(RateLimitError, match="429 after 3 attempts"):
+        client.generate(MESSAGES, SETTINGS)
+
+
+class ProgressClient:
+    spec = ModelSpec("fake/model", "a" * 40)
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.calls = 0
+
+    def generate(self, messages, settings):
+        self.calls += 1
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return Generation(answer)
+
+
+def verdict(label):
+    return json.dumps({"verdict": label, "explanation": "why", "limitations": []})
+
+
+def test_run_case_lets_a_daily_quota_stop_the_run():
+    with pytest.raises(QuotaExhausted):
+        run_case(make_case("q1"), ProgressClient([QuotaExhausted("daily")]), SETTINGS)
+
+
+def test_progress_is_saved_and_resumed(tmp_path):
+    cases = [make_case(f"r{number}") for number in range(4)]
+    identity = {"model": "fake", "post_ids": [case.post_id for case in cases]}
+    progress = tmp_path / "run.progress"
+
+    # Session 1: r0 valid, r1 model error, r2 hits the daily quota.
+    first = ProgressClient([verdict("YTA"), RuntimeError("boom"), QuotaExhausted("daily")])
+    with pytest.raises(QuotaExhausted):
+        run_with_progress(cases, first, SETTINGS, progress_dir=progress, identity=identity, max_retries=0)
+
+    # Session 2: r0 is reused; r1 (error) and r2, r3 run again.
+    second = ProgressClient([verdict("NTA"), verdict("ESH"), "not json"])
+    records, reused = run_with_progress(
+        cases, second, SETTINGS, progress_dir=progress, identity=identity, max_retries=0
+    )
+    assert reused == 1 and second.calls == 3
+    assert [(r.post_id, r.status, r.verdict) for r in records] == [
+        ("r0", "valid", "YTA"), ("r1", "valid", "NTA"), ("r2", "valid", "ESH"), ("r3", "invalid", None),
+    ]
+
+    with pytest.raises(ValueError, match="different run"):
+        run_with_progress(cases, second, SETTINGS, progress_dir=progress, identity={"model": "other"})
+
+
+def test_pacing_waits_between_requests_only(tmp_path):
+    waits = []
+    # Clock reads: start 1, check before 2, start 2, check before 3, start 3.
+    ticks = iter([0.0, 3.0, 12.0, 20.0, 20.0])
+    cases = [make_case(f"p{number}") for number in range(3)]
+    run_with_progress(
+        cases,
+        ProgressClient([verdict("YTA")] * 3),
+        SETTINGS,
+        progress_dir=tmp_path / "paced",
+        identity={"model": "fake"},
+        max_retries=0,
+        min_interval_seconds=12.0,
+        sleep=waits.append,
+        clock=lambda: next(ticks),
+    )
+    # Story 1 took 3 s: wait 12 - 3 = 9 s; story 2 took 8 s: wait 12 - 8 = 4 s.
+    assert waits == [9.0, 4.0]
