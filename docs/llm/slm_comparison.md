@@ -260,7 +260,7 @@ the Golden Dataset is never read. Results are filled in from the saved outputs a
 | Comparison candidate | `google/gemma-3-4b-it` (gated) | `093f9f388b31de276ce2de164bdc2081324b9767` |
 | Comparison candidate | `meta-llama/Llama-3.2-3B-Instruct` (gated) | `0cb88a4f764b7a12671c53f0838cd831a0843b95` |
 | Baseline SLM | `Qwen/Qwen2.5-1.5B-Instruct` | `775b11afaf83e0dc75bd5abaf90133e47b3ec082` |
-| External API baseline | `gemini-3.8-flash` (Gemini API, free tier) | stable ID; the API-reported `modelVersion` is recorded in `run_config.json` |
+| External API baseline | `gemini-3.5-flash-lite` (Gemini API, free tier) | stable ID; the API-reported `modelVersion` is recorded in `run_config.json` |
 
 All are set in `llm.comparison` in `configs/default.yaml`. The Qwen runs are the LLM-02 runs (same prompt
 fingerprint, sample and settings), so they are not repeated.
@@ -268,14 +268,23 @@ fingerprint, sample and settings), so they are not repeated.
 **Gemini API.** GPT-4o mini was not chosen because its API snapshot (`gpt-4o-mini-2024-07-18`) shuts down on
 14 January 2027, before the final evaluation. The key is read from the `GEMINI_API_KEY` environment variable (a
 Colab secret), sent in a header and never written to files or logs. Temperature 0 approximates greedy decoding.
-`gemini-3.8-flash` always thinks internally (lowest level `low`); thinking tokens count toward
-`maxOutputTokens`, so the API limit is 8,192 instead of the local models' 512 new tokens. API latency includes the
+Thinking is set to `minimal` (the model's default), the closest setting to a direct answer; any thinking
+tokens count toward `maxOutputTokens`, so the API limit is 8,192 instead of the local models' 512 new tokens. API latency includes the
 network and any rate-limit backoff, so it is not comparable to local GPU latency.
 
-**Free tier.** The first attempt hit HTTP 429 (too many requests) after about 30 stories, and answers took
-35–115 s including retries. The run therefore uses:
+**Why Flash-Lite.** Milestone 2 names Gemini 3.8 Flash, and ARCH-02 leaves the exact API model open ("verify
+availability"). The first attempt used `gemini-3.8-flash`: on the free tier it allows 5 requests per minute and
+**20 per day**, it hit HTTP 429 after about 30 stories, and answers took 35–115 s including retries. At 20 requests
+per day the 100 development stories need at least 5 days and the ~200 Golden stories at least 10, which does not
+fit the Week 13 final evaluation or leave room for a rerun. `gemini-3.5-flash-lite` (stable, released July 2026,
+no shutdown date announced) allows 15 requests per minute and 500 per day on the same free tier, so both runs fit
+in one day. It is a weaker model, so the external reference is more modest; it is a baseline only, not a
+candidate for the default SLM, so the selection rule is unaffected. The same model must be used for the
+development and Golden runs.
 
-- pacing: at least `min_interval_seconds` (12 s, 5 requests per minute; set it from the project's limits in AI
+**Free tier.** The run uses:
+
+- pacing: at least `min_interval_seconds` (5 s; 15 requests per minute; set it from the project's limits in AI
   Studio) between request starts. The wait is between stories, not inside a story's latency;
 - waits as long as the API asks on a per-minute 429 (`Retry-After` or `retryDelay`), up to 8 attempts;
 - a daily-quota 429 stops the run at once (exit code 3) without counting the story as failed;
@@ -303,7 +312,7 @@ sample, then reports per model:
 - paired agreement and macro-F1 on the cases every model answered validly;
 - median and p95 latency of the single direct call.
 
-| Metric | Qwen3-4B | Qwen2.5-1.5B | Gemma 3 4B | Llama 3.2 3B | Gemini 3.8 Flash |
+| Metric | Qwen3-4B | Qwen2.5-1.5B | Gemma 3 4B | Llama 3.2 3B | Gemini 3.5 Flash-Lite |
 | --- | --- | --- | --- | --- | --- |
 | Valid response rate | 100% | 98% | TBD | TBD | TBD |
 | Attempted accuracy (80 consensus) | TBD | TBD | TBD | TBD | TBD |
@@ -344,7 +353,7 @@ answers are excluded from both and reported next to them.
 | Qwen2.5-1.5B | TBD | TBD | TBD | TBD |
 | Gemma 3 4B | TBD | TBD | TBD | TBD |
 | Llama 3.2 3B | TBD | TBD | TBD | TBD |
-| Gemini 3.8 Flash | TBD | TBD | TBD | TBD |
+| Gemini 3.5 Flash-Lite | TBD | TBD | TBD | TBD |
 
 ## Rough multi-call latency
 
@@ -401,13 +410,13 @@ python scripts/run_llm_baseline.py --prepared-dir artifacts/data-combined-v2 --o
   --dtype bfloat16
 python scripts/run_llm_baseline.py --prepared-dir artifacts/data-combined-v2 --output-dir OUT/baseline/llama-3.2-3b \
   --issue LLM-03 --model meta-llama/Llama-3.2-3B-Instruct --revision 0cb88a4f764b7a12671c53f0838cd831a0843b95
-python scripts/run_llm_baseline.py --prepared-dir artifacts/data-combined-v2 --output-dir OUT/baseline/gemini-3.8-flash \
+python scripts/run_llm_baseline.py --prepared-dir artifacts/data-combined-v2 --output-dir OUT/baseline/gemini-3.5-flash-lite \
   --issue LLM-03 --provider gemini-api
 
 # Comparison and blinded review sheets
 python scripts/compare_llm_models.py --output-dir OUT/comparison \
   --run-dir LLM02/qwen3-4b --run-dir LLM02/qwen25-15b --run-dir OUT/baseline/gemma-3-4b \
-  --run-dir OUT/baseline/llama-3.2-3b --run-dir OUT/baseline/gemini-3.8-flash
+  --run-dir OUT/baseline/llama-3.2-3b --run-dir OUT/baseline/gemini-3.5-flash-lite
 
 # Rough multi-call timing, per candidate
 python scripts/time_rough_pipeline.py --prepared-dir artifacts/data-combined-v2 --output-dir OUT/timing/qwen3-4b \

@@ -134,13 +134,15 @@ llm:
       revision: 775b11afaf83e0dc75bd5abaf90133e47b3ec082
     api_baseline:
       provider: gemini-api
-      model: gemini-3.8-flash  # stable ID; the API-reported version is recorded per run
+      # Stable ID; the API-reported version is recorded per run. Chosen over gemini-3.8-flash,
+      # whose free tier (20 requests per day) cannot fit the development and Golden runs.
+      model: gemini-3.5-flash-lite
       api_key_env: GEMINI_API_KEY  # Colab secret / environment only, never in Git
-      thinking_level: low  # lowest level gemini-3.8-flash accepts; thinking cannot be turned off
+      thinking_level: minimal  # the model's default; closest to a direct answer
       max_output_tokens: 8192  # includes thinking tokens
-      # Free tier: seconds between request starts (12 s = 5 requests per minute).
+      # Free tier: seconds between request starts (15 requests per minute -> 4 s; 5 s leaves a margin).
       # Set it from the limits in AI Studio (Usage / Rate limits).
-      min_interval_seconds: 12
+      min_interval_seconds: 5
   # Section 5 selection rule; the reference is the current default.
   selection:
     reference_model: Qwen/Qwen3-4B-Instruct-2507

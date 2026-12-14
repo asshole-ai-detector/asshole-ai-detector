@@ -55,7 +55,7 @@ def test_model_spec_accepts_4bit_and_api_spec_validates():
     assert ModelSpec("m/x", "a" * 40, quantization="bnb-4bit").quantization == "bnb-4bit"
     with pytest.raises(ValueError, match="quantization"):
         ModelSpec("m/x", "a" * 40, quantization="8bit")
-    assert ApiModelSpec("gemini-3.8-flash").provider == "gemini-api"
+    assert ApiModelSpec("gemini-3.5-flash-lite").provider == "gemini-api"
     with pytest.raises(ValueError):
         ApiModelSpec(" ")
     with pytest.raises(ValueError, match="provider"):
@@ -65,7 +65,7 @@ def test_model_spec_accepts_4bit_and_api_spec_validates():
 def gemini(monkeypatch, post, **kwargs):
     monkeypatch.setenv("TEST_GEMINI_KEY", "secret-key")
     return GeminiChatClient(
-        ApiModelSpec("gemini-3.8-flash"),
+        ApiModelSpec("gemini-3.5-flash-lite"),
         api_key_env="TEST_GEMINI_KEY",
         post=post,
         sleep=lambda seconds: None,
@@ -79,7 +79,7 @@ def ok_response(text='{"verdict": "YTA"}'):
             {"content": {"parts": [{"text": "thinking...", "thought": True}, {"text": text}]}}
         ],
         "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "thoughtsTokenCount": 7},
-        "modelVersion": "gemini-3.8-flash-001",
+        "modelVersion": "gemini-3.5-flash-lite-001",
     }
 
 
@@ -94,7 +94,7 @@ def test_gemini_request_and_response(monkeypatch):
     generation = client.generate(MESSAGES, SETTINGS)
 
     url, body, headers = calls[0]
-    assert url.endswith("/models/gemini-3.8-flash:generateContent")
+    assert url.endswith("/models/gemini-3.5-flash-lite:generateContent")
     assert headers == {"x-goog-api-key": "secret-key"}
     assert body["systemInstruction"] == {"parts": [{"text": "System rules"}]}
     assert body["contents"] == [{"role": "user", "parts": [{"text": "The story"}]}]
@@ -102,7 +102,7 @@ def test_gemini_request_and_response(monkeypatch):
     assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low"}
     assert generation == Generation('{"verdict": "YTA"}', 10, 5)
     environment = client.environment()
-    assert environment["api_model_versions"] == ["gemini-3.8-flash-001"]
+    assert environment["api_model_versions"] == ["gemini-3.5-flash-lite-001"]
     assert environment["thought_tokens_total"] == 7
     assert "secret-key" not in str(environment)
 
@@ -110,7 +110,7 @@ def test_gemini_request_and_response(monkeypatch):
 def test_gemini_needs_key(monkeypatch):
     monkeypatch.delenv("MISSING_KEY", raising=False)
     with pytest.raises(ValueError, match="MISSING_KEY"):
-        GeminiChatClient(ApiModelSpec("gemini-3.8-flash"), api_key_env="MISSING_KEY")
+        GeminiChatClient(ApiModelSpec("gemini-3.5-flash-lite"), api_key_env="MISSING_KEY")
 
 
 def http_error(code):
@@ -516,7 +516,7 @@ def test_gemini_waits_as_long_as_the_api_asks(monkeypatch):
     waits = []
     monkeypatch.setenv("TEST_GEMINI_KEY", "secret-key")
     client = GeminiChatClient(
-        ApiModelSpec("gemini-3.8-flash"),
+        ApiModelSpec("gemini-3.5-flash-lite"),
         api_key_env="TEST_GEMINI_KEY",
         post=scripted_post(
             google_error(429, delay="37s"), google_error(429, retry_after="5"), ok_response()
@@ -613,3 +613,16 @@ def test_pacing_waits_between_requests_only(tmp_path):
     )
     # Story 1 took 3 s: wait 12 - 3 = 9 s; story 2 took 8 s: wait 12 - 8 = 4 s.
     assert waits == [9.0, 4.0]
+
+
+def test_configured_api_baseline_is_flash_lite_with_minimal_thinking():
+    import yaml
+
+    api = yaml.safe_load((ROOT / "configs/default.yaml").read_text(encoding="utf-8"))["llm"][
+        "comparison"
+    ]["api_baseline"]
+    script = runpy.run_path(str(ROOT / "scripts/run_llm_baseline.py"), run_name="not_main")
+    spec = script["api_spec"](api["model"], api)
+
+    assert (spec.name, spec.thinking_level) == ("gemini-3.5-flash-lite", "minimal")
+    assert api["min_interval_seconds"] >= 60 / 15  # within 15 requests per minute
