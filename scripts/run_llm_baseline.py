@@ -22,6 +22,8 @@ from asshole_ai_detector.llm.baseline import (
     write_run,
 )
 from asshole_ai_detector.llm.client import (
+    ApiModelSpec,
+    GeminiChatClient,
     GenerationSettings,
     ModelSpec,
     TransformersChatClient,
@@ -40,19 +42,35 @@ def git_commit() -> str | None:
 
 
 def model_spec(
-    model: str | None, revision: str | None, options: dict
+    model: str | None,
+    revision: str | None,
+    options: dict,
+    *,
+    dtype: str | None = None,
+    quantization: str | None = None,
 ) -> ModelSpec:
     """Model from the CLI if given, else the configured LLM-01 default.
 
     Uses ``is not None`` so an empty ``--model ""`` or ``--revision ""`` reaches
     ``ModelSpec`` and is rejected, instead of silently falling back to the
-    default model's name or revision.
+    default model's name or revision. ``dtype`` / ``quantization`` override the
+    configured loading (for example bfloat16 for Gemma 3, or 4-bit).
     """
     return ModelSpec(
         name=model if model is not None else options["model"],
         revision=revision if revision is not None else options["revision"],
-        dtype=options["dtype"],
-        quantization=options["quantization"],
+        dtype=dtype if dtype is not None else options["dtype"],
+        quantization=quantization if quantization is not None else options["quantization"],
+    )
+
+
+def api_spec(model: str, api: dict) -> ApiModelSpec:
+    """External API baseline settings from ``llm.comparison.api_baseline``."""
+    return ApiModelSpec(
+        name=model,
+        provider=api["provider"],
+        thinking_level=api.get("thinking_level"),
+        max_output_tokens=int(api.get("max_output_tokens", 8192)),
     )
 
 
@@ -65,10 +83,22 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=None, help="Run only the first N")
     parser.add_argument("--model",type=str,default=None,help="Optional comparator model ID")
     parser.add_argument("--revision",type=str,default=None,help="Pinned 40-character model revision")
+    parser.add_argument(
+        "--provider",
+        choices=("transformers", "gemini-api"),
+        default="transformers",
+        help="gemini-api runs the external API baseline (key in GEMINI_API_KEY)",
+    )
+    parser.add_argument("--dtype", choices=("float16", "bfloat16", "float32"), default=None)
+    parser.add_argument("--quantization", choices=("none", "bnb-4bit"), default=None)
+    parser.add_argument("--issue", default=None, help="Issue recorded in run_config.json")
 
     args = parser.parse_args()
 
-    if (args.model is None) != (args.revision is None):
+    if args.provider == "gemini-api":
+        if args.revision is not None or args.dtype or args.quantization:
+            parser.error("API models take no --revision, --dtype or --quantization")
+    elif (args.model is None) != (args.revision is None):
         parser.error("--model and --revision must be supplied together")
 
     settings_file = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -89,13 +119,20 @@ def main() -> None:
     if args.limit is not None:
         sample = sample[: args.limit]
 
-    spec = model_spec(args.model, args.revision, options)
     settings = GenerationSettings(
         max_new_tokens=options["max_new_tokens"],
         do_sample=options["do_sample"],
         seed=options["seed"],
     )
-    client = TransformersChatClient(spec)
+    if args.provider == "gemini-api":
+        api = settings_file["llm"]["comparison"]["api_baseline"]
+        spec = api_spec(args.model or api["model"], api)
+        client = GeminiChatClient(spec, api_key_env=api["api_key_env"])
+    else:
+        spec = model_spec(
+            args.model, args.revision, options, dtype=args.dtype, quantization=args.quantization
+        )
+        client = TransformersChatClient(spec)
     started = datetime.now(UTC).isoformat()
 
     def progress(record) -> None:
@@ -108,7 +145,7 @@ def main() -> None:
         sample, client, settings, max_retries=options["max_retries"], on_record=progress
     )
     config = {
-        "issue": "LLM-02" if args.model is not None else "LLM-01",
+        "issue": args.issue or ("LLM-02" if args.model is not None else "LLM-01"),
         "configuration": "direct_baseline",
         "model": vars(spec),
         "generation": settings.to_dict(),
