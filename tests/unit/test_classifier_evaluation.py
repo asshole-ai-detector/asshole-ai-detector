@@ -19,6 +19,7 @@ from asshole_ai_detector.classifier.evaluation import (
     stratified_calibration_split,
     summarize_info_behavior,
     summarize_token_lengths,
+    verify_checkpoint_development_provenance,
 )
 from asshole_ai_detector.classifier.predict import logits_to_classify_verdict_output
 from asshole_ai_detector.classifier.training import TrainingConfig, save_checkpoint
@@ -225,7 +226,15 @@ def test_evaluate_cli_validates_args_and_saves_calibration(monkeypatch, tmp_path
         max_length=512,
         device="cpu",
         is_calibrated=False,
-        metadata={"training_config": {"max_length": 512}, "run_info": {}},
+        metadata={
+            "training_config": {"max_length": 512},
+            "run_info": {
+                "aita_overlap": {
+                    "status": "checked_exact_ids_and_text",
+                    "manifest_id": "3d9a3091manifest",
+                }
+            },
+        },
         predict_logits=lambda texts, batch_size: [
             [6.0, 0.0, 0.0, 0.0, 0.0],
             [0.0, 6.0, 0.0, 0.0, 0.0],
@@ -263,4 +272,235 @@ def test_evaluate_cli_validates_args_and_saves_calibration(monkeypatch, tmp_path
     assert loaded_cal.source_manifest_id == "3d9a3091manifest"
     report = json.loads((out_dir / "evaluation_report.json").read_text(encoding="utf-8"))
     assert report["checkpoint_metadata"]["probabilities_calibrated_after_run"] is True
+    assert report["provenance_check"]["status"] == "verified_exact_manifest_match"
+    assert report["provenance_check"]["compatible"] is True
     assert report["golden_data_used"] is False
+
+
+def test_verify_checkpoint_development_provenance_rejects_missing_or_unchecked():
+    with pytest.raises(ValueError, match="missing run_info"):
+        verify_checkpoint_development_provenance({}, development_manifest_id="m1")
+
+    with pytest.raises(ValueError, match="missing run_info.aita_overlap"):
+        verify_checkpoint_development_provenance(
+            {"run_info": {}}, development_manifest_id="m1"
+        )
+
+    for bad_status in (None, "not_checked", "unknown_jsonl_input"):
+        with pytest.raises(ValueError, match="without verified AITA"):
+            verify_checkpoint_development_provenance(
+                {
+                    "run_info": {
+                        "aita_overlap": {"status": bad_status, "manifest_id": "m1"}
+                    }
+                },
+                development_manifest_id="m1",
+            )
+
+    with pytest.raises(ValueError, match="missing manifest_id"):
+        verify_checkpoint_development_provenance(
+            {
+                "run_info": {
+                    "aita_overlap": {
+                        "status": "checked_exact_ids_and_text",
+                        "manifest_id": None,
+                    }
+                }
+            },
+            development_manifest_id="m1",
+        )
+
+
+def test_verify_checkpoint_development_provenance_cross_manifest_compatibility():
+    c1 = make_case("c1", "NTA")
+    c2 = make_case("c2", "YTA")
+    g1 = make_case("g1", "ESH")
+    unseen = make_case("c_new", "NAH")
+
+    ckpt_meta = {
+        "run_info": {
+            "aita_overlap": {
+                "status": "checked_exact_ids_and_text",
+                "manifest_id": "train_manifest_a",
+            }
+        }
+    }
+
+    # Exact match passes directly without needing training_aita_prepared.
+    exact = verify_checkpoint_development_provenance(
+        ckpt_meta, development_manifest_id="train_manifest_a"
+    )
+    assert exact["status"] == "verified_exact_manifest_match"
+
+    # Different manifest without training export fails closed.
+    with pytest.raises(ValueError, match="manifest mismatch"):
+        verify_checkpoint_development_provenance(
+            ckpt_meta,
+            development_manifest_id="eval_manifest_b",
+            development_cases=[c1, c2],
+        )
+
+    # Wrong training export manifest fails closed.
+    wrong_training = SimpleNamespace(
+        splits=SimpleNamespace(
+            held_out=[g1],
+            development=[c1, c2],
+            manifest=SimpleNamespace(manifest_id="other_manifest"),
+        )
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        verify_checkpoint_development_provenance(
+            ckpt_meta,
+            development_manifest_id="eval_manifest_b",
+            development_cases=[c1, c2],
+            training_aita_prepared=wrong_training,
+        )
+
+    # Matching training export that excluded all evaluated dev cases (across held_out + dev) passes.
+    compatible_training = SimpleNamespace(
+        splits=SimpleNamespace(
+            held_out=[g1, c2],
+            development=[c1],
+            manifest=SimpleNamespace(manifest_id="train_manifest_a"),
+        )
+    )
+    compat = verify_checkpoint_development_provenance(
+        ckpt_meta,
+        development_manifest_id="eval_manifest_b",
+        development_cases=[c1, c2],
+        training_aita_prepared=compatible_training,
+    )
+    assert compat["status"] == "verified_compatible_manifest_exclusions"
+    assert compat["verified_development_cases"] == 2
+
+    # If any evaluated dev case was NOT excluded by training manifest, fail closed.
+    with pytest.raises(ValueError, match="Incompatible checkpoint/development provenance"):
+        verify_checkpoint_development_provenance(
+            ckpt_meta,
+            development_manifest_id="eval_manifest_b",
+            development_cases=[c1, unseen],
+            training_aita_prepared=compatible_training,
+        )
+
+
+def test_evaluate_cli_blocks_calibration_on_missing_or_incompatible_provenance(
+    monkeypatch, tmp_path
+):
+    script = _load_eval_script()
+    checkpoint = tmp_path / "best"
+    save_checkpoint(Mock(), Mock(), checkpoint, TrainingConfig(), [])
+
+    dev_cases = [
+        make_case("c1", "NTA"),
+        make_case("c2", "NTA"),
+        make_case("c3", "YTA"),
+        make_case("c4", "YTA"),
+    ]
+    eval_prepared = SimpleNamespace(
+        splits=SimpleNamespace(
+            development=dev_cases,
+            held_out=[],
+            manifest=SimpleNamespace(
+                manifest_id="eval_manifest_b",
+                held_out_ids=frozenset(),
+            ),
+        )
+    )
+    train_prepared = SimpleNamespace(
+        splits=SimpleNamespace(
+            development=dev_cases,
+            held_out=[],
+            manifest=SimpleNamespace(
+                manifest_id="train_manifest_a",
+                held_out_ids=frozenset(),
+            ),
+        )
+    )
+    predict_called = False
+
+    def fake_predict(texts, batch_size):
+        nonlocal predict_called
+        predict_called = True
+        return [
+            [6.0, 0.0, 0.0, 0.0, 0.0],
+            [6.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 6.0, 0.0, 0.0, 0.0],
+            [0.0, 6.0, 0.0, 0.0, 0.0],
+        ]
+
+    # 1. Missing provenance -> fails before inference and never writes calibration.json.
+    bad_service = SimpleNamespace(
+        tokenizer=SimpleNamespace(encode=lambda text, add_special_tokens=True: text.split()),
+        max_length=512,
+        device="cpu",
+        is_calibrated=False,
+        metadata={"training_config": {"max_length": 512}, "run_info": {}},
+        predict_logits=fake_predict,
+    )
+    monkeypatch.setitem(script, "load_prepared", lambda path, strict: eval_prepared)
+    monkeypatch.setitem(script, "load_classifier_service", lambda *a, **k: bad_service)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate_classifier.py",
+            "--checkpoint-dir",
+            str(checkpoint),
+            "--aita-prepared-dir",
+            str(tmp_path / "eval_aita"),
+            "--output-dir",
+            str(tmp_path / "out_fail"),
+            "--save-calibration",
+        ],
+    )
+    with pytest.raises(ValueError, match="missing run_info.aita_overlap"):
+        script["main"]()
+    assert predict_called is False
+    assert not (checkpoint / "calibration.json").exists()
+
+    # 2. Cross-manifest with verified --training-aita-prepared-dir -> succeeds.
+    cross_service = SimpleNamespace(
+        tokenizer=SimpleNamespace(encode=lambda text, add_special_tokens=True: text.split()),
+        max_length=512,
+        device="cpu",
+        is_calibrated=False,
+        metadata={
+            "training_config": {"max_length": 512},
+            "run_info": {
+                "aita_overlap": {
+                    "status": "checked_exact_ids_and_text",
+                    "manifest_id": "train_manifest_a",
+                }
+            },
+        },
+        predict_logits=fake_predict,
+    )
+    eval_dir = tmp_path / "eval_aita"
+    train_dir = tmp_path / "train_aita"
+
+    def load_by_path(path, strict):
+        return train_prepared if Path(path) == train_dir else eval_prepared
+
+    monkeypatch.setitem(script, "load_prepared", load_by_path)
+    monkeypatch.setitem(script, "load_classifier_service", lambda *a, **k: cross_service)
+    out_ok = tmp_path / "out_cross"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate_classifier.py",
+            "--checkpoint-dir",
+            str(checkpoint),
+            "--aita-prepared-dir",
+            str(eval_dir),
+            "--training-aita-prepared-dir",
+            str(train_dir),
+            "--output-dir",
+            str(out_ok),
+            "--save-calibration",
+        ],
+    )
+    script["main"]()
+    report = json.loads((out_ok / "evaluation_report.json").read_text(encoding="utf-8"))
+    assert report["provenance_check"]["status"] == "verified_compatible_manifest_exclusions"
+    assert (checkpoint / "calibration.json").is_file()

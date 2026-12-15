@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from random import Random
 from typing import Any
 
@@ -21,6 +21,7 @@ from asshole_ai_detector.classifier.calibration import (
     evaluate_calibration,
     fit_temperature,
 )
+from asshole_ai_detector.classifier.data import aita_text_fingerprint
 from asshole_ai_detector.classifier.predict import (
     logits_to_classify_verdict_output,
     moral_verdict_margin,
@@ -37,6 +38,7 @@ from asshole_ai_detector.schemas.case import VERDICTS, AITACase
 from asshole_ai_detector.schemas.tools import ClassifyVerdictOutput
 
 DEFAULT_CANDIDATE_T_INFO = (0.10, 0.20, 0.30, 0.40, 0.50)
+REQUIRED_AITA_OVERLAP_STATUS = "checked_exact_ids_and_text"
 
 
 def _percentile(values: Sequence[float], q: float) -> float:
@@ -69,6 +71,122 @@ def extract_development_cases(prepared: PreparedData) -> list[AITACase]:
             f"Development partition overlaps Golden held_out pool ({len(overlap)} IDs)"
         )
     return sorted(development, key=lambda case: case.post_id)
+
+
+def verify_checkpoint_development_provenance(
+    checkpoint_metadata: Mapping[str, Any],
+    *,
+    development_manifest_id: str,
+    development_cases: Sequence[AITACase] | None = None,
+    training_aita_prepared: PreparedData | None = None,
+) -> dict[str, Any]:
+    """Verify that checkpoint training exclusions are compatible with the evaluated dev set.
+
+    Requires ``run_info.aita_overlap.status == "checked_exact_ids_and_text"`` and
+    a non-empty ``run_info.aita_overlap.manifest_id``. When the checkpoint was
+    trained against the exact same AITA manifest, compatibility is verified
+    directly. When trained against a different manifest, ``training_aita_prepared``
+    (matching the checkpoint's ``aita_overlap.manifest_id``) and
+    ``development_cases`` must be supplied so every evaluated development case
+    can be verified as excluded (both exact ``post_id`` and normalized
+    ``title + "\\n" + text`` fingerprint) during CLF-01 preparation.
+    """
+    if not isinstance(development_manifest_id, str) or not development_manifest_id.strip():
+        raise ValueError("development_manifest_id must be a non-empty string")
+
+    run_info = checkpoint_metadata.get("run_info")
+    if run_info is None:
+        raise ValueError(
+            "Checkpoint training_metadata.json is missing run_info provenance; "
+            "cannot verify AITA development exclusion compatibility"
+        )
+    if not isinstance(run_info, Mapping):
+        raise TypeError("Checkpoint run_info provenance must be a JSON object")
+
+    overlap = run_info.get("aita_overlap")
+    if overlap is None:
+        raise ValueError(
+            "Checkpoint training_metadata.json is missing run_info.aita_overlap "
+            "provenance; cannot verify AITA development exclusion compatibility"
+        )
+    if not isinstance(overlap, Mapping):
+        raise TypeError("Checkpoint run_info.aita_overlap provenance must be a JSON object")
+
+    overlap_status = overlap.get("status")
+    if overlap_status != REQUIRED_AITA_OVERLAP_STATUS:
+        raise ValueError(
+            "Checkpoint was trained without verified AITA Golden/development "
+            f"overlap exclusions (status={overlap_status!r}, "
+            f"expected {REQUIRED_AITA_OVERLAP_STATUS!r})"
+        )
+
+    checkpoint_manifest_id = overlap.get("manifest_id")
+    if not isinstance(checkpoint_manifest_id, str) or not checkpoint_manifest_id.strip():
+        raise ValueError(
+            "Checkpoint run_info.aita_overlap is missing manifest_id; "
+            "cannot verify AITA development exclusion compatibility"
+        )
+
+    if checkpoint_manifest_id == development_manifest_id:
+        return {
+            "status": "verified_exact_manifest_match",
+            "compatible": True,
+            "checkpoint_aita_overlap_status": overlap_status,
+            "checkpoint_aita_manifest_id": checkpoint_manifest_id,
+            "development_manifest_id": development_manifest_id,
+        }
+
+    if training_aita_prepared is None or not development_cases:
+        raise ValueError(
+            "Checkpoint/development AITA manifest mismatch: checkpoint excluded "
+            f"manifest {checkpoint_manifest_id!r}, but evaluation uses development "
+            f"manifest {development_manifest_id!r}. Pass --training-aita-prepared-dir "
+            "pointing to the checkpoint's AITA export to verify cross-manifest "
+            "exclusion compatibility."
+        )
+
+    training_manifest_id = training_aita_prepared.splits.manifest.manifest_id
+    if training_manifest_id != checkpoint_manifest_id:
+        raise ValueError(
+            "Provided --training-aita-prepared-dir has manifest "
+            f"{training_manifest_id!r}, which does not match the checkpoint's "
+            f"run_info.aita_overlap.manifest_id {checkpoint_manifest_id!r}"
+        )
+
+    protected_cases = [
+        *training_aita_prepared.splits.held_out,
+        *training_aita_prepared.splits.development,
+    ]
+    excluded_ids = {case.post_id for case in protected_cases}
+    excluded_fingerprints = {
+        aita_text_fingerprint(development_input_text(case))
+        for case in protected_cases
+    }
+
+    unexcluded = [
+        case.post_id
+        for case in development_cases
+        if case.post_id not in excluded_ids
+        or aita_text_fingerprint(development_input_text(case))
+        not in excluded_fingerprints
+    ]
+    if unexcluded:
+        sample = ", ".join(sorted(unexcluded)[:5])
+        raise ValueError(
+            "Incompatible checkpoint/development provenance: "
+            f"{len(unexcluded)} evaluated development case(s) were not in the "
+            f"exact ID+text exclusions of training manifest {checkpoint_manifest_id!r} "
+            f"(e.g., {sample})"
+        )
+
+    return {
+        "status": "verified_compatible_manifest_exclusions",
+        "compatible": True,
+        "checkpoint_aita_overlap_status": overlap_status,
+        "checkpoint_aita_manifest_id": checkpoint_manifest_id,
+        "development_manifest_id": development_manifest_id,
+        "verified_development_cases": len(development_cases),
+    }
 
 
 def summarize_token_lengths(

@@ -26,6 +26,7 @@ from asshole_ai_detector.classifier.evaluation import (
     evaluate_development_predictions,
     extract_development_cases,
     summarize_token_lengths,
+    verify_checkpoint_development_provenance,
 )
 from asshole_ai_detector.classifier.predict import load_classifier_service
 from asshole_ai_detector.classifier.training import DEFAULT_CONFIG_PATH
@@ -45,6 +46,15 @@ def main() -> None:
         type=Path,
         required=True,
         help="DATA-05 AITA export folder (e.g., artifacts/data-semantic)",
+    )
+    parser.add_argument(
+        "--training-aita-prepared-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Optional DATA-05 export matching the checkpoint's training "
+            "aita_overlap.manifest_id to verify cross-manifest exclusion compatibility"
+        ),
     )
     parser.add_argument(
         "--output-dir",
@@ -100,6 +110,18 @@ def main() -> None:
         config_path=args.config,
     )
 
+    training_aita_prepared = (
+        load_prepared(args.training_aita_prepared_dir, strict=True)
+        if args.training_aita_prepared_dir is not None
+        else None
+    )
+    provenance_check = verify_checkpoint_development_provenance(
+        service.metadata,
+        development_manifest_id=manifest_id,
+        development_cases=dev_cases,
+        training_aita_prepared=training_aita_prepared,
+    )
+
     texts = [development_input_text(case) for case in dev_cases]
     token_stats = summarize_token_lengths(
         texts, service.tokenizer, max_length=service.max_length
@@ -133,6 +155,7 @@ def main() -> None:
                 True if args.save_calibration else service.is_calibrated
             ),
         },
+        "provenance_check": provenance_check,
         "device": service.device,
         "max_length": service.max_length,
         "inference_seconds": elapsed_seconds,

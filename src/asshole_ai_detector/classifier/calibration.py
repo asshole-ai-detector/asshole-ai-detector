@@ -140,7 +140,12 @@ def negative_log_likelihood(
     probabilities: Sequence[Sequence[float]],
     y_true: Sequence[int],
 ) -> float:
-    """Mean cross-entropy / negative log-likelihood (natural log)."""
+    """Mean cross-entropy / negative log-likelihood from probabilities (natural log).
+
+    Clips probabilities at ``_EPS`` (1e-15) to avoid ``log(0)`` for probability-only
+    callers. Logit-based evaluation and temperature fitting use
+    :func:`negative_log_likelihood_from_logits` without probability clipping.
+    """
     clean_probs, clean_targets = _validate_probabilities_and_targets(
         probabilities, y_true
     )
@@ -149,6 +154,18 @@ def negative_log_likelihood(
         for row, target in zip(clean_probs, clean_targets, strict=True)
     )
     return total / len(clean_targets)
+
+
+def negative_log_likelihood_from_logits(
+    logits: Sequence[Sequence[float]],
+    y_true: Sequence[int],
+    *,
+    temperature: float = 1.0,
+) -> float:
+    """Exact unclipped mean cross-entropy / NLL computed directly in logit space."""
+    clean_logits, clean_targets = _validate_logits_and_targets(logits, y_true)
+    temp = _check_temperature(temperature)
+    return _nll_for_temp(clean_logits, clean_targets, temp)
 
 
 def brier_score(
@@ -247,7 +264,7 @@ def evaluate_calibration(
     accuracy = sum(
         pred == target for pred, target in zip(preds, clean_targets, strict=True)
     ) / len(clean_targets)
-    nll = negative_log_likelihood(probs, clean_targets)
+    nll = _nll_for_temp(clean_logits, clean_targets, temp)
     brier = brier_score(probs, clean_targets)
     ece, reliability_bins = expected_calibration_error(
         probs, clean_targets, num_bins=bins_count
@@ -264,10 +281,9 @@ def evaluate_calibration(
     }
 
 
-def _nll_for_log_temp(
-    logits: list[list[float]], targets: list[int], log_temp: float
+def _nll_for_temp(
+    logits: list[list[float]], targets: list[int], temp: float
 ) -> float:
-    temp = math.exp(log_temp)
     total = 0.0
     for row, target in zip(logits, targets, strict=True):
         scaled = [value / temp for value in row]
@@ -275,6 +291,12 @@ def _nll_for_log_temp(
         log_denom = peak + math.log(sum(math.exp(value - peak) for value in scaled))
         total += log_denom - scaled[target]
     return total / len(targets)
+
+
+def _nll_for_log_temp(
+    logits: list[list[float]], targets: list[int], log_temp: float
+) -> float:
+    return _nll_for_temp(logits, targets, math.exp(log_temp))
 
 
 def fit_temperature(

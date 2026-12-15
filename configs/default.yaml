@@ -87,7 +87,8 @@ rag:
 
 classifier:
   model_family: roberta-base
-  model_revision: null  # pin 40-char commit SHA once verified on training runtime
+  # Pinned Hugging Face commit for FacebookAI/roberta-base (last modified 2024-02-19).
+  model_revision: e2da8e2f811d1448a5b465c236feacd80ffbac7b
   labels: [NTA, YTA, ESH, NAH, INFO]
   tokenizer_max_length: 512
   learning_rate: 2.0e-5

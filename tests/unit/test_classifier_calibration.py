@@ -18,6 +18,7 @@ from asshole_ai_detector.classifier.calibration import (
     fit_temperature,
     load_calibration,
     negative_log_likelihood,
+    negative_log_likelihood_from_logits,
     save_calibration,
     softmax,
 )
@@ -191,3 +192,24 @@ def test_evaluate_calibration_rejects_invalid_probabilities():
         evaluate_calibration([], [])
     with pytest.raises(ValueError, match="sum to 1"):
         negative_log_likelihood([[0.5, 0.5, 0.5, 0.0, 0.0]], [0])
+
+
+def test_evaluate_calibration_nll_matches_unclipped_logit_space_objective():
+    # Extreme wrong logit gap of 100 causes softmax probability underflow (< 1e-15).
+    # evaluate_calibration must match the unclipped log-softmax NLL used by fit_temperature.
+    logits = [[100.0, 0.0, 0.0, 0.0, 0.0]]
+    targets = [1]
+
+    expected = negative_log_likelihood_from_logits(logits, targets, temperature=1.0)
+    evaluated = evaluate_calibration(logits, targets, temperature=1.0)
+
+    assert expected == pytest.approx(100.0, rel=1e-6)
+    assert evaluated["nll"] == pytest.approx(expected, rel=1e-12)
+
+    best_t, before, after = fit_temperature(logits, targets)
+    assert before["nll"] == pytest.approx(expected, rel=1e-12)
+    assert after["nll"] == pytest.approx(
+        negative_log_likelihood_from_logits(logits, targets, temperature=best_t),
+        rel=1e-12,
+    )
+    assert after["nll"] < before["nll"]

@@ -518,6 +518,7 @@ def test_history_is_saved_after_each_epoch(monkeypatch, tmp_path):
 def test_training_config_reads_default_yaml_and_validates_new_fields():
     cfg = TrainingConfig.from_yaml()
     assert cfg.model_name == "roberta-base"
+    assert cfg.model_revision == "e2da8e2f811d1448a5b465c236feacd80ffbac7b"
     assert cfg.max_length == 512
     assert cfg.selection_metric == "val_macro_f1_moral"
     assert cfg.weight_decay == pytest.approx(0.01)

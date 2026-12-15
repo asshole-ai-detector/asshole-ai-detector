@@ -6,7 +6,7 @@ CLF-03 extends the CLF-02 five-class RoBERTa-base pipeline (`NTA`, `YTA`, `ESH`,
 
 1. **Controlled 512-token training (`configs/default.yaml`):** `tokenizer_max_length: 512`, AdamW weight decay (`0.01`), linear LR warmup + decay (`warmup_ratio: 0.1`), gradient clipping (`max_grad_norm: 1.0`), and configurable imbalance handling (`--sampling natural|inverse-sqrt` and `--loss-weighting none|inverse-sqrt|inverse-freq`), selecting the best checkpoint on 4-class moral macro-F1 (`val_macro_f1_moral`).
 2. **AITA development-set evaluation & domain-shift diagnostics (`classifier/evaluation.py`, `scripts/evaluate_classifier.py`):** Evaluates strictly on the AITA **development** partition (verifying zero overlap with the Golden `held_out` pool), measuring 4-class moral accuracy, 4-class moral macro-F1, per-class precision/recall/F1, 5×5 confusion matrix, 512-token truncation rate, and `INFO` probability distribution.
-3. **Post-hoc temperature scaling (`classifier/calibration.py`):** Fits a single scalar temperature $T > 0$ minimizing negative log-likelihood (NLL) strictly on stratified AITA development consensus logits (never Golden data), evaluates NLL, multi-class Brier score, and Expected Calibration Error (ECE) with reliability bins before vs. after calibration, persists checksum-verified `calibration.json`, and flips `probabilities_calibrated: true` in `training_metadata.json` only after on-disk verification.
+3. **Post-hoc temperature scaling (`classifier/calibration.py`):** Fits a single scalar temperature $T > 0$ minimizing exact unclipped logit-space negative log-likelihood (NLL) strictly on stratified AITA development consensus logits (never Golden data), evaluates NLL (using the same unclipped logit-space objective as temperature fitting), multi-class Brier score, and Expected Calibration Error (ECE) with reliability bins before vs. after calibration, persists checksum-verified `calibration.json`, and flips `probabilities_calibrated: true` in `training_metadata.json` only after on-disk verification.
 4. **Schema-validated `classify_verdict` inference service (`classifier/predict.py`):** Validates inputs against `ClassifyVerdictInput` and outputs against `ClassifyVerdictOutput` (`ContractModel`), enforcing calibrated checkpoints by default (`require_calibrated=True`).
 
 ## Contract & Architecture Invariants
@@ -29,25 +29,27 @@ uv sync --frozen --group classifier --group data
 
 ### 2. Controlled 512-Token Training Experiments (Scruples CLF-01)
 
-Use the CLF-01 export verified against the finalized RAG-04 semantic AITA manifest (`3d9a3091…`, `aita_overlap.status == "checked_exact_ids_and_text"`). `scripts/train_classifier.py` reads defaults from `configs/default.yaml` (`roberta-base`, `max_length=512`, `lr=2e-5`, `batch_size=8`, `epochs=3`, `weight_decay=0.01`, `warmup_ratio=0.1`, `max_grad_norm=1.0`, `selection_metric=val_macro_f1_moral`) and refuses unchecked overlap or non-empty output directories.
+Use the CLF-01 export verified against the finalized RAG-04 semantic AITA manifest (`3d9a3091…`, `aita_overlap.status == "checked_exact_ids_and_text"`). `scripts/train_classifier.py` reads defaults from `configs/default.yaml` (`roberta-base` pinned to `e2da8e2f811d1448a5b465c236feacd80ffbac7b`, `max_length=512`, `lr=2e-5`, `batch_size=8`, `epochs=3`, `weight_decay=0.01`, `warmup_ratio=0.1`, `max_grad_norm=1.0`, `selection_metric=val_macro_f1_moral`) and refuses unchecked overlap or non-empty output directories.
 
 ```sh
 # Candidate A: inverse-sqrt sampling + warmup/decay + grad clipping (512 tokens)
 uv run --no-sync python scripts/train_classifier.py \
   --prepared-data-dir artifacts/clf-01-scruples-v1 \
   --output-dir artifacts/classifier/clf03-512-inv-sqrt-sampling \
+  --model-revision e2da8e2f811d1448a5b465c236feacd80ffbac7b \
   --sampling inverse-sqrt --loss-weighting none
 
 # Candidate B: natural sampling + inverse-sqrt class-weighted loss (512 tokens)
 uv run --no-sync python scripts/train_classifier.py \
   --prepared-data-dir artifacts/clf-01-scruples-v1 \
   --output-dir artifacts/classifier/clf03-512-weighted-loss \
+  --model-revision e2da8e2f811d1448a5b465c236feacd80ffbac7b \
   --sampling natural --loss-weighting inverse-sqrt
 ```
 
 ### 3. AITA Development Evaluation & Temperature Calibration
 
-Evaluates strictly on `artifacts/data-semantic/development.jsonl` (asserting zero Golden overlap), caches private logits/predictions (post IDs and scores only, no story text) to `--output-dir`, fits temperature scaling on a stratified 50% development consensus fold, verifies before/after calibration on the held-out 50% development consensus fold, and (with `--save-calibration`) writes `calibration.json` and flips `probabilities_calibrated: true` on the selected checkpoint:
+Evaluates strictly on `artifacts/data-semantic/development.jsonl` (asserting zero Golden overlap and verifying that the checkpoint's `run_info.aita_overlap` exclusions are compatible with the evaluated development manifest; pass `--training-aita-prepared-dir` if evaluating against a different manifest whose development cases are a subset of the checkpoint's training exclusions), caches private logits/predictions (post IDs and scores only, no story text) to `--output-dir`, fits temperature scaling on a stratified 50% development consensus fold, verifies before/after calibration on the held-out 50% development consensus fold, and (with `--save-calibration`) writes `calibration.json` and flips `probabilities_calibrated: true` on the selected checkpoint:
 
 ```sh
 uv run --no-sync python scripts/evaluate_classifier.py \
@@ -82,6 +84,8 @@ result = service.classify_verdict({"neutralized_scenario": "..."})
 ## Experiment & Calibration Results (Colab T4)
 
 > **Status:** Complete. Both 512-token Colab T4 runs (`clf03-512-inv-sqrt-sampling` and `clf03-512-weighted-loss`) and their AITA development evaluations/calibrations (`artifacts/clf-01-scruples-v1`, `artifacts/data-semantic` manifest `3d9a3091…`) are finished. **`clf03-512-inv-sqrt-sampling`** is selected as the winning calibrated checkpoint ($T = 1.9131$, `probabilities_calibrated: true`).
+>
+> **Reproducibility & Pinned Revision:** Both Colab T4 runs initialized from Hugging Face `roberta-base` (`FacebookAI/roberta-base`) at revision `e2da8e2f811d1448a5b465c236feacd80ffbac7b` (unchanged HEAD since `2024-02-19T12:39:28Z`), with `seed=42`, `max_length=512`, `lr=2e-5`, `batch_size=8`, `epochs=3`, `weight_decay=0.01`, `warmup_ratio=0.1`, `max_grad_norm=1.0`, `torch 2.15.0+cu132`, and `transformers 5.24.1` on a Tesla T4. Because `model_revision` was `null` during the initial Colab run and `transformers 5.24.1` left `model.config._commit_hash` as `null`, `configs/default.yaml` now pins `classifier.model_revision: e2da8e2f811d1448a5b465c236feacd80ffbac7b` and `scripts/train_classifier.py` falls back to `config.model_revision` when recording `run_info.model_revision`.
 
 ### Scruples 512-Token Validation Comparison
 

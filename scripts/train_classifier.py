@@ -430,10 +430,9 @@ def main() -> None:
             if device.startswith("cuda")
             else None
         ),
-        "model_revision": getattr(
-            model.config,
-            "_commit_hash",
-            config.model_revision,
+        "model_revision": (
+            getattr(model.config, "_commit_hash", None)
+            or config.model_revision
         ),
         "sampling_strategy": args.sampling,
         "loss_weighting": config.loss_weighting,
