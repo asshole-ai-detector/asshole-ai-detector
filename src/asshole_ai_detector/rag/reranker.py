@@ -1,23 +1,27 @@
-"""Qwen3 reranker scoring of dense-search candidates (RAG-05, Section 3.5 step 3).
+"""Qwen3 reranker scoring of dense-search candidates (RAG-05 / RAG-06, Section 3.5 step 3).
 
-Each (query, post) pair gets a relevance probability in [0, 1]. The post text is
-the same ``title + "\\n" + text`` that RAG-01 embeds. This is a preliminary scoring
-step for the latency check: the retry threshold, evidence selection and the
-complete ``retrieve_similar_cases`` contract are later RAG work.
+Each (query, post) pair gets a relevance probability in [0, 1] using
+``Qwen/Qwen3-Reranker-0.6B`` at its pinned revision and the Milestone 2
+Section 3.5 instruction. The post text is the same ``title + "\\n" + text``
+that RAG-01 embeds.
 """
+
+from __future__ import annotations
 
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import yaml
 
 from asshole_ai_detector.rag.embeddings import DEFAULT_CONFIG_PATH, document_text
-from asshole_ai_detector.rag.retrieval import DenseHit
 from asshole_ai_detector.schemas.case import AITACase
+
+if TYPE_CHECKING:
+    from asshole_ai_detector.rag.retrieval import DenseHit
 
 # Scores a batch of (query, document) pairs; one score per pair, in order.
 ScorePairs = Callable[[list[tuple[str, str]]], Sequence[float]]
