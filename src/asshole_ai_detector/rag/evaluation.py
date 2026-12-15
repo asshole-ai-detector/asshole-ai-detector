@@ -21,24 +21,29 @@ from __future__ import annotations
 import csv
 import json
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from random import Random
 from typing import Any, Literal
 
 from asshole_ai_detector.evaluation.golden_annotation_review import cohens_kappa
+from asshole_ai_detector.rag.embeddings import Embedder
 from asshole_ai_detector.rag.latency import percentile
-from asshole_ai_detector.rag.reranker import RerankedHit
+from asshole_ai_detector.rag.reranker import RerankedHit, ScorePairs
 from asshole_ai_detector.rag.retrieval import (
     DEFAULT_COMMENT_WORD_LIMIT,
     DEFAULT_COMMENTS_PER_CASE,
     DenseHit,
+    VectorIndex,
     build_retrieval_output,
+    build_retry_query,
+    retrieve_similar_cases,
 )
 from asshole_ai_detector.schemas.case import VERDICTS, AITACase
 from asshole_ai_detector.schemas.tools import (
     RetrievalParameters,
+    RetrieveSimilarCasesInput,
     RetrieveSimilarCasesOutput,
 )
 
@@ -52,6 +57,24 @@ RELEVANCE_LABELS: tuple[RelevanceLabel, ...] = (
 CONSENSUS_BUCKETS: tuple[str, ...] = (*VERDICTS, "DISPUTED")
 
 DEFAULT_CANDIDATE_CONFIG_SPEC = "20:10:5,30:15:5,50:15:5"
+
+RETRY_SWEEP_LIMITATION = (
+    "Preliminary single-pass sweep against initial reranker scores and human "
+    "relevance labels only; it measures pair-level discrimination and query "
+    "retry trigger rate, not actual post-retry score or relevance improvement. "
+    "Validate the selected threshold end-to-end with evaluate_retry_workflow()."
+)
+
+
+def require_evaluation_safe(readiness: Mapping[str, Any]) -> None:
+    """Fail fast when an index is not RAG-04 evaluation-safe."""
+    if readiness.get("evaluation_safe") is not True:
+        note = readiness.get("note") or "index readiness reported evaluation_safe=False"
+        raise ValueError(
+            f"Refusing Stage 1 evaluation on a non-evaluation-safe index: {note} "
+            "Complete the RAG-04 semantic scan and supply --semantic-audit for an "
+            "evaluation-guarded index."
+        )
 
 _LABEL_ALIASES: dict[str, RelevanceLabel] = {
     "relevant": "relevant",
@@ -798,7 +821,13 @@ def recommend_rerank_retry_threshold(
     mode: Literal["lenient", "strict"] = "lenient",
     thresholds: Sequence[float] | None = None,
 ) -> dict[str, Any]:
-    """Sweep ``rerank_retry_threshold`` against human relevance labels & query trigger rate."""
+    """Sweep ``rerank_retry_threshold`` against human relevance labels & query trigger rate.
+
+    Note: this is a preliminary single-pass diagnostic over initial retrieval
+    scores and does not execute the deterministic retry pass or measure
+    post-retry improvement. Validate the chosen threshold against the full retry
+    workflow with :func:`evaluate_retry_workflow`.
+    """
     pair_lookup = _pair_to_item_id(blinded_key)
     pair_scores: list[float] = []
     pair_positives: list[bool] = []
@@ -823,6 +852,7 @@ def recommend_rerank_retry_threshold(
             "mode": mode,
             "recommended_threshold": None,
             "note": "Need both relevant and non-relevant labeled pairs to recommend a threshold",
+            "limitation": RETRY_SWEEP_LIMITATION,
             "sweep": [],
         }
 
@@ -855,8 +885,228 @@ def recommend_rerank_retry_threshold(
         "selection_criterion": (
             f"maximize Youden's J on {mode} relevance, tie-break by F1 then proximity to 0.5"
         ),
+        "limitation": RETRY_SWEEP_LIMITATION,
         "best_metrics": best,
         "sweep": sweep,
+    }
+
+
+def evaluate_retry_workflow(
+    requests: Sequence[RetrieveSimilarCasesInput | Mapping[str, Any]],
+    thresholds: Sequence[float],
+    *,
+    index: VectorIndex,
+    get_case: Callable[[str], AITACase | None],
+    score_pairs: ScorePairs,
+    embedder: Embedder | None = None,
+    embed_query: Callable[[str], Sequence[float]] | None = None,
+    cap_text: Callable[[str], str] | None = None,
+    comments_per_case: int = DEFAULT_COMMENTS_PER_CASE,
+    comment_word_limit: int = DEFAULT_COMMENT_WORD_LIMIT,
+    query_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Validate candidate ``rerank_retry_threshold`` values on the full retry workflow.
+
+    Unlike :func:`recommend_rerank_retry_threshold` (which only sweeps single-pass
+    initial reranker scores), this helper runs :func:`retrieve_similar_cases`
+    without retry and with retry enabled at each candidate threshold so actual
+    post-retry score, confidence, evidence-set, and non-degradation behavior are
+    measured end to end. Output contains IDs and metrics only (no raw story text).
+    """
+    if not requests:
+        raise ValueError("requests must not be empty")
+    if not thresholds:
+        raise ValueError("thresholds must not be empty")
+
+    clean_thresholds: list[float] = []
+    for raw_t in thresholds:
+        t = float(raw_t)
+        if not 0.0 <= t <= 1.0:
+            raise ValueError(f"Threshold must be in [0.0, 1.0], got {t}")
+        clean_thresholds.append(t)
+
+    if query_ids is not None:
+        if len(query_ids) != len(requests):
+            raise ValueError("query_ids length must match requests length")
+        if len(set(query_ids)) != len(query_ids):
+            raise ValueError("query_ids must be unique")
+        resolved_ids = [str(qid) for qid in query_ids]
+    else:
+        resolved_ids = [f"Q-{idx:03d}" for idx in range(1, len(requests) + 1)]
+
+    validated_requests: list[RetrieveSimilarCasesInput] = [
+        req
+        if isinstance(req, RetrieveSimilarCasesInput)
+        else RetrieveSimilarCasesInput.model_validate(req)
+        for req in requests
+    ]
+
+    # Single-pass baseline (structured retry fields cleared so retry cannot fire).
+    baselines: list[RetrieveSimilarCasesOutput] = []
+    has_structured_retry: list[bool] = []
+    for req in validated_requests:
+        retry_query = build_retry_query(req.relationship, req.trigger, req.actions)
+        usable_retry = (
+            retry_query is not None
+            and retry_query.strip().lower() != req.neutralized_scenario.strip().lower()
+        )
+        has_structured_retry.append(usable_retry)
+        baseline_req = req.model_copy(
+            update={"relationship": None, "trigger": None, "actions": []}
+        )
+        baselines.append(
+            retrieve_similar_cases(
+                baseline_req,
+                index=index,
+                get_case=get_case,
+                score_pairs=score_pairs,
+                embedder=embedder,
+                embed_query=embed_query,
+                cap_text=cap_text,
+                comments_per_case=comments_per_case,
+                comment_word_limit=comment_word_limit,
+            )
+        )
+
+    n_queries = len(validated_requests)
+    n_structured = sum(has_structured_retry)
+    threshold_reports: list[dict[str, Any]] = []
+
+    for threshold in clean_thresholds:
+        per_query: list[dict[str, Any]] = []
+        triggered_count = 0
+        improved_count = 0
+        kept_initial_count = 0
+        degraded_count = 0
+        evidence_changed_count = 0
+
+        best_before_all: list[float] = []
+        best_after_all: list[float] = []
+        conf_before_all: list[float] = []
+        conf_after_all: list[float] = []
+        best_delta_triggered: list[float] = []
+        conf_delta_triggered: list[float] = []
+
+        for qid, req, base, usable in zip(
+            resolved_ids, validated_requests, baselines, has_structured_retry, strict=True
+        ):
+            retry_req = req.model_copy(
+                update={
+                    "parameters": req.parameters.model_copy(
+                        update={"reranker_threshold": threshold}
+                    )
+                }
+            )
+            out = retrieve_similar_cases(
+                retry_req,
+                index=index,
+                get_case=get_case,
+                score_pairs=score_pairs,
+                embedder=embedder,
+                embed_query=embed_query,
+                cap_text=cap_text,
+                comments_per_case=comments_per_case,
+                comment_word_limit=comment_word_limit,
+            )
+
+            before_rank = (
+                len(base.retrieved_cases) > 0,
+                base.best_reranker_score,
+                base.retrieval_confidence,
+            )
+            after_rank = (
+                len(out.retrieved_cases) > 0,
+                out.best_reranker_score,
+                out.retrieval_confidence,
+            )
+            triggered = out.retry_performed
+            improved = triggered and after_rank > before_rank
+            degraded = after_rank < before_rank
+            evidence_changed = triggered and (
+                [c.post_id for c in out.retrieved_cases]
+                != [c.post_id for c in base.retrieved_cases]
+            )
+            best_delta = out.best_reranker_score - base.best_reranker_score
+            conf_delta = out.retrieval_confidence - base.retrieval_confidence
+
+            best_before_all.append(base.best_reranker_score)
+            best_after_all.append(out.best_reranker_score)
+            conf_before_all.append(base.retrieval_confidence)
+            conf_after_all.append(out.retrieval_confidence)
+
+            if triggered:
+                triggered_count += 1
+                best_delta_triggered.append(best_delta)
+                conf_delta_triggered.append(conf_delta)
+                if improved:
+                    improved_count += 1
+                else:
+                    kept_initial_count += 1
+                if evidence_changed:
+                    evidence_changed_count += 1
+            if degraded:
+                degraded_count += 1
+
+            per_query.append(
+                {
+                    "query_id": qid,
+                    "has_structured_retry_query": usable,
+                    "retry_performed": triggered,
+                    "improved": improved,
+                    "degraded": degraded,
+                    "evidence_changed": evidence_changed,
+                    "best_score_before": base.best_reranker_score,
+                    "best_score_after": out.best_reranker_score,
+                    "best_score_delta": best_delta,
+                    "confidence_before": base.retrieval_confidence,
+                    "confidence_after": out.retrieval_confidence,
+                    "confidence_delta": conf_delta,
+                }
+            )
+
+        mean_best_before = sum(best_before_all) / n_queries
+        mean_best_after = sum(best_after_all) / n_queries
+        mean_conf_before = sum(conf_before_all) / n_queries
+        mean_conf_after = sum(conf_after_all) / n_queries
+
+        threshold_reports.append(
+            {
+                "threshold": threshold,
+                "n_queries": n_queries,
+                "n_structured_queries": n_structured,
+                "retry_triggered_count": triggered_count,
+                "retry_trigger_rate": triggered_count / n_queries,
+                "retry_improved_count": improved_count,
+                "retry_improved_rate_among_triggered": (
+                    improved_count / triggered_count if triggered_count else None
+                ),
+                "retry_kept_initial_count": kept_initial_count,
+                "degraded_count": degraded_count,
+                "evidence_changed_count": evidence_changed_count,
+                "mean_best_score_before": mean_best_before,
+                "mean_best_score_after": mean_best_after,
+                "mean_best_score_delta_all": mean_best_after - mean_best_before,
+                "mean_best_score_delta_triggered": (
+                    sum(best_delta_triggered) / triggered_count
+                    if triggered_count
+                    else None
+                ),
+                "mean_confidence_before": mean_conf_before,
+                "mean_confidence_after": mean_conf_after,
+                "mean_confidence_delta_all": mean_conf_after - mean_conf_before,
+                "mean_confidence_delta_triggered": (
+                    sum(conf_delta_triggered) / triggered_count
+                    if triggered_count
+                    else None
+                ),
+                "per_query": per_query,
+            }
+        )
+
+    return {
+        "n_queries": n_queries,
+        "n_structured_queries": n_structured,
+        "thresholds": threshold_reports,
     }
 
 

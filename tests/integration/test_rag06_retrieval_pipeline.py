@@ -9,6 +9,7 @@ from test_prepare_data import raw_row
 
 from asshole_ai_detector.data.pipeline import export_prepared, prepare
 from asshole_ai_detector.rag.embeddings import Embedder, EmbeddingConfig
+from asshole_ai_detector.rag.evaluation import evaluate_retry_workflow
 from asshole_ai_detector.rag.index import build_index, open_index
 from asshole_ai_detector.rag.retrieval import RetrievalConfig, RetrievalService
 from asshole_ai_detector.schemas.case import VERDICTS
@@ -187,7 +188,47 @@ def test_rag06_full_pipeline_on_persisted_chroma_index(tmp_path):
         assert retried.retry_performed is True
         assert retried.best_reranker_score == pytest.approx(0.88)
 
-        # 3. Runtime retrieval never mutates the persisted ChromaDB index or manifest.
+        # 3. Validate candidate retry thresholds end-to-end against full retry workflow.
+        retry_validation = evaluate_retry_workflow(
+            [
+                {
+                    "neutralized_scenario": "low_score_trigger vague story",
+                    "relationship": "roommates",
+                    "trigger": "unpaid utilities",
+                    "actions": ["sent reminder", "split bill"],
+                    "parameters": {
+                        "dense_top_k": 20,
+                        "rerank_top_k": 15,
+                        "evidence_top_k": 5,
+                    },
+                },
+                {
+                    "neutralized_scenario": "My roommate refused to pay utilities.",
+                    "relationship": "roommates",
+                    "trigger": "unpaid utilities",
+                    "actions": ["asked politely"],
+                    "parameters": {
+                        "dense_top_k": 20,
+                        "rerank_top_k": 15,
+                        "evidence_top_k": 5,
+                    },
+                },
+            ],
+            [0.20, 0.50],
+            index=opened.collection,
+            get_case=opened.get_case,
+            score_pairs=score_pairs,
+            embedder=embedder,
+            query_ids=["q_weak", "q_strong"],
+        )
+        t020, t050 = retry_validation["thresholds"]
+        assert t020["retry_triggered_count"] == 0
+        assert t050["retry_triggered_count"] == 1
+        assert t050["retry_improved_count"] == 1
+        assert t050["degraded_count"] == 0
+        assert t050["mean_best_score_delta_triggered"] == pytest.approx(0.66)
+
+        # 4. Runtime retrieval never mutates the persisted ChromaDB index or manifest.
         assert opened.collection.count() == count_before
 
     assert (generation / "index_manifest.json").read_bytes() == manifest_before

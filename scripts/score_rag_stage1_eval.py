@@ -22,6 +22,7 @@ from typing import Any
 
 from asshole_ai_detector.rag.evaluation import (
     load_relevance_labels,
+    require_evaluation_safe,
     score_stage1_evaluation,
 )
 
@@ -76,6 +77,7 @@ def main() -> None:
             parser.error(f"Missing required Stage 1 run file: {required}")
 
     run_report = json.loads(run_report_path.read_text(encoding="utf-8"))
+    require_evaluation_safe(run_report.get("readiness", {}))
     per_config_rows = _load_jsonl(rows_path)
     blinded_key = json.loads(key_path.read_text(encoding="utf-8"))
 

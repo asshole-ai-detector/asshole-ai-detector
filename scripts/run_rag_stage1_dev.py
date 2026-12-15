@@ -2,8 +2,9 @@
 
 Runs one or more candidate retrieval configs (dense_top_k:rerank_top_k:evidence_top_k)
 on a stratified sample of 50 AITA development stories (strictly excluding Golden data):
-1. Verifies the RAG-02 index manifest and records its generation build_id,
-   semantic_selection_audit_id, and RAG-04 readiness status.
+1. Verifies the RAG-02 index manifest, records its generation build_id,
+   semantic_selection_audit_id, and RAG-04 readiness status, and fails fast if
+   ``evaluation_safe`` is False (refusing to evaluate on a preliminary index).
 2. Runs one dense search (at max dense_top_k) + Qwen3-Reranker-0.6B scoring pass per
    story, then evaluates every candidate config through the validated RAG-06 pipeline.
 3. Exports a blinded two-annotator relevance worksheet (blinded_worksheet.json,
@@ -39,6 +40,7 @@ from asshole_ai_detector.rag.evaluation import (
     evaluate_configs_from_pool,
     parse_candidate_configs,
     recommend_disagreement_threshold,
+    require_evaluation_safe,
     sample_dev_stories,
     summarize_config_row,
     write_blinded_packet,
@@ -81,12 +83,13 @@ def main() -> None:
     if args.output_dir.exists() and any(args.output_dir.iterdir()):
         parser.error(f"Output directory is not empty: {args.output_dir}")
 
-    import torch
+    if args.device.startswith("cuda"):
+        import torch
 
-    if args.device.startswith("cuda") and not torch.cuda.is_available():
-        raise RuntimeError(
-            "CUDA not detected. Pass --device cpu or select a GPU runtime."
-        )
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "CUDA not detected. Pass --device cpu or select a GPU runtime."
+            )
 
     raw_config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     rag = raw_config["rag"]
@@ -120,16 +123,6 @@ def main() -> None:
     )
     query_cases = {case.post_id: case for case in dev_stories}
 
-    embedder = load_qwen3_embedder(embedding_config, device=args.device)
-    score_pairs = load_qwen3_reranker(reranker_config, device=args.device)
-
-    def embed_query(text: str) -> list[float]:
-        return embedder.embed_queries([text])[0]
-
-    def cap_text(text: str) -> str:
-        return cap_tokens(text, embedder.tokenizer, embedding_config)
-
-    start_time = time.perf_counter()
     config_outputs_by_query: dict[str, dict[str, RetrieveSimilarCasesOutput]] = {}
     per_config_rows: list[dict[str, Any]] = []
 
@@ -141,21 +134,40 @@ def main() -> None:
         expected_source=(source["hf_dataset"], source["revision"]),
         semantic_audit=args.semantic_audit,
     ) as opened:
-        # Verify index matches embedder and contains none of the sampled dev queries.
+        # Fail fast before loading GPU models if the index is not evaluation-safe
+        # or if any sampled dev query appears in the retrieval index.
+        collection_metric = opened.collection.configuration_json["hnsw"]["space"]
         settings = index_settings(
             opened.manifest,
-            collection_metric=opened.collection.configuration_json["hnsw"]["space"],
-            embedding_manifest=embedder.manifest(),
+            collection_metric=collection_metric,
+            embedding_manifest=embedding_config.manifest(),
         )
         readiness = index_readiness(
             prepared.report["semantic_near_duplicate_scan"], settings
         )
+        require_evaluation_safe(readiness)
         leaked = opened.collection.get(ids=sorted(query_cases))["ids"]
         if leaked:
             raise ValueError(
                 f"Sampled development stories found inside retrieval index: {leaked[:5]}"
             )
         print(json.dumps({"index": settings, "readiness": readiness}, indent=2))
+
+        embedder = load_qwen3_embedder(embedding_config, device=args.device)
+        score_pairs = load_qwen3_reranker(reranker_config, device=args.device)
+        settings = index_settings(
+            opened.manifest,
+            collection_metric=collection_metric,
+            embedding_manifest=embedder.manifest(),
+        )
+
+        def embed_query(text: str) -> list[float]:
+            return embedder.embed_queries([text])[0]
+
+        def cap_text(text: str) -> str:
+            return cap_tokens(text, embedder.tokenizer, embedding_config)
+
+        start_time = time.perf_counter()
 
         for number, story in enumerate(dev_stories, start=1):
             query_text = document_text(story)

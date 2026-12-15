@@ -6,23 +6,27 @@ import csv
 import json
 import runpy
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from asshole_ai_detector.rag.evaluation import (
+    RETRY_SWEEP_LIMITATION,
     build_blinded_worksheet,
     compute_disagreement_separation,
     compute_precision_at_k,
     compute_relevance_agreement,
     compute_verdict_agreement,
     evaluate_configs_from_pool,
+    evaluate_retry_workflow,
     load_relevance_labels,
     normalize_relevance_label,
     parse_candidate_configs,
     recommend_disagreement_threshold,
     recommend_rerank_retry_threshold,
+    require_evaluation_safe,
     sample_dev_stories,
     score_stage1_evaluation,
     summarize_config_row,
@@ -245,6 +249,7 @@ def test_agreement_precision_verdict_agreement_disagreement_and_thresholds():
     assert retry_rec["recommended_threshold"] is not None
     assert 0.30 <= retry_rec["recommended_threshold"] <= 0.60
     assert retry_rec["best_metrics"]["youden_j"] == pytest.approx(1.0)
+    assert retry_rec["limitation"] == RETRY_SWEEP_LIMITATION
 
     full = score_stage1_evaluation(
         rows,
@@ -365,3 +370,239 @@ def test_run_stage1_cli_refuses_non_empty_output_dir(monkeypatch, tmp_path):
     # Verify parse_candidate_configs is reachable in script namespace.
     assert callable(script["parse_candidate_configs"])
     assert SimpleNamespace(ok=True).ok
+
+
+def test_require_evaluation_safe_enforces_true_flag():
+    require_evaluation_safe({"evaluation_safe": True, "note": "guarded"})
+    with pytest.raises(ValueError, match="non-evaluation-safe"):
+        require_evaluation_safe(
+            {"evaluation_safe": False, "note": "Preliminary development index only."}
+        )
+    with pytest.raises(ValueError, match="non-evaluation-safe"):
+        require_evaluation_safe({})
+
+
+def test_run_stage1_cli_fails_fast_on_non_evaluation_safe_index(monkeypatch, tmp_path):
+    prepared_dir = tmp_path / "prepared"
+    out_dir = tmp_path / "stage1-out"
+
+    dev_cases = [make_case(f"dev_{i:02d}", VERDICTS[i % 4]) for i in range(4)]
+    fake_prepared = SimpleNamespace(
+        splits=SimpleNamespace(
+            development=dev_cases,
+            manifest=SimpleNamespace(held_out_ids=set()),
+        ),
+        report={"semantic_near_duplicate_scan": "not_run"},
+    )
+
+    class FakeCollection:
+        def __init__(self) -> None:
+            self.configuration_json = {"hnsw": {"space": "cosine"}}
+
+        def get(self, *, ids):
+            return {"ids": []}
+
+    script = runpy.run_path(str(RUN_SCRIPT), run_name="not_main")
+    embed_config = script["EmbeddingConfig"]()
+    fake_manifest = {
+        "build_id": "prelim_build_123",
+        "indexed_cases": 100,
+        "per_top_verdict": {"NTA": 25, "YTA": 25, "ESH": 25, "NAH": 25},
+        "inputs": {
+            "embedding": embed_config.manifest(),
+            "distance": "cosine",
+            "source_dataset": "MattBoraske/reddit-AITA-submissions-and-comments-multiclass",
+            "source_revision": "rev",
+            "split_manifest_id": "split_1",
+            "split_strategy": "combined_stratified",
+            "purpose": "development_preliminary",
+            "semantic_selection_audit_id": None,
+        },
+    }
+
+    @contextmanager
+    def fake_open_index(*args, **kwargs):
+        yield SimpleNamespace(
+            manifest=fake_manifest,
+            collection=FakeCollection(),
+            get_case=lambda pid: None,
+        )
+
+    model_load_called = False
+
+    def fail_if_loaded(*args, **kwargs):
+        nonlocal model_load_called
+        model_load_called = True
+        raise AssertionError("Models should not be loaded when evaluation_safe is False")
+
+    globs = script["main"].__globals__
+    monkeypatch.setitem(globs, "load_prepared", lambda *a, **kw: fake_prepared)
+    monkeypatch.setitem(globs, "open_index", fake_open_index)
+    monkeypatch.setitem(globs, "load_qwen3_embedder", fail_if_loaded)
+    monkeypatch.setitem(globs, "load_qwen3_reranker", fail_if_loaded)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_rag_stage1_dev.py",
+            "--prepared-dir",
+            str(prepared_dir),
+            "--output-dir",
+            str(out_dir),
+            "--sample-size",
+            "4",
+            "--device",
+            "cpu",
+        ],
+    )
+
+    with pytest.raises(ValueError, match="non-evaluation-safe"):
+        script["main"]()
+    assert model_load_called is False
+    assert not out_dir.exists()
+
+
+def test_score_cli_refuses_non_evaluation_safe_run_report(monkeypatch, tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "stage1_run_report.json").write_text(
+        json.dumps(
+            {
+                "issue": "RAG-06",
+                "index": {"build_id": "prelim_1"},
+                "readiness": {
+                    "evaluation_safe": False,
+                    "note": "Preliminary development index only.",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "per_config_results.jsonl").write_text("", encoding="utf-8")
+    (run_dir / "blinded_key.json").write_text(json.dumps({"items": {}}), encoding="utf-8")
+    ann_a = tmp_path / "a.csv"
+    ann_b = tmp_path / "b.csv"
+    ann_a.write_text("item_id,relevance_label\n", encoding="utf-8")
+    ann_b.write_text("item_id,relevance_label\n", encoding="utf-8")
+
+    script = runpy.run_path(str(SCORE_SCRIPT), run_name="not_main")["main"].__globals__
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "score_rag_stage1_eval.py",
+            "--run-dir",
+            str(run_dir),
+            "--annotator-a",
+            str(ann_a),
+            "--annotator-b",
+            str(ann_b),
+        ],
+    )
+    with pytest.raises(ValueError, match="non-evaluation-safe"):
+        script["main"]()
+
+
+def test_evaluate_retry_workflow_measures_actual_retry_gain_and_non_degradation():
+    cases = {
+        f"c{i}": make_case(f"c{i}", VERDICTS[i % 4]) for i in range(6)
+    }
+
+    class FakeIndex:
+        def count(self) -> int:
+            return len(cases)
+
+        def query(self, *, query_embeddings, n_results, include):
+            ids = sorted(cases)[:n_results]
+            return {"ids": [ids], "distances": [[0.1 * (i + 1) for i in range(len(ids))]]}
+
+    def embed_query(text: str) -> list[float]:
+        vec = [0.0] * 1024
+        vec[0] = 1.0
+        return vec
+
+    # q_improve: weak initial (0.35), strong structured retry (0.85)
+    # q_no_gain: weak initial (0.40), weaker structured retry (0.20) -> keeps initial
+    # q_unstructured: weak initial (0.30), no structured fields -> retry cannot fire
+    # q_high: strong initial (0.90) -> only triggers if threshold > 0.90
+    def score_pairs(pairs: list[tuple[str, str]]) -> list[float]:
+        scores: list[float] = []
+        for query, doc in pairs:
+            q_lower = query.lower()
+            if "relationship: siblings" in q_lower:
+                scores.append(0.85 if "c0" in doc else 0.70)
+            elif "relationship: coworkers" in q_lower:
+                scores.append(0.20)
+            elif "secret_improve" in q_lower:
+                scores.append(0.35 if "c1" in doc else 0.25)
+            elif "secret_nogain" in q_lower:
+                scores.append(0.40 if "c2" in doc else 0.30)
+            elif "secret_unstructured" in q_lower:
+                scores.append(0.30)
+            else:
+                scores.append(0.90 if "c3" in doc else 0.65)
+        return scores
+
+    requests = [
+        {
+            "neutralized_scenario": "SECRET_IMPROVE vague scenario text",
+            "relationship": "siblings",
+            "trigger": "shared car",
+            "actions": ["took keys"],
+            "parameters": {"dense_top_k": 6, "rerank_top_k": 5, "evidence_top_k": 3},
+        },
+        {
+            "neutralized_scenario": "SECRET_NOGAIN vague scenario text",
+            "relationship": "coworkers",
+            "trigger": "missed deadline",
+            "actions": ["escalated"],
+            "parameters": {"dense_top_k": 6, "rerank_top_k": 5, "evidence_top_k": 3},
+        },
+        {
+            "neutralized_scenario": "SECRET_UNSTRUCTURED no structured fields",
+            "parameters": {"dense_top_k": 6, "rerank_top_k": 5, "evidence_top_k": 3},
+        },
+        {
+            "neutralized_scenario": "strong initial scenario text",
+            "relationship": "roommates",
+            "trigger": "rent",
+            "actions": ["reminded"],
+            "parameters": {"dense_top_k": 6, "rerank_top_k": 5, "evidence_top_k": 3},
+        },
+    ]
+
+    report = evaluate_retry_workflow(
+        requests,
+        [0.30, 0.50],
+        index=FakeIndex(),
+        get_case=cases.get,
+        score_pairs=score_pairs,
+        embed_query=embed_query,
+        query_ids=["q_improve", "q_no_gain", "q_unstructured", "q_high"],
+    )
+
+    assert report["n_queries"] == 4
+    assert report["n_structured_queries"] == 3
+    # Ensure no raw scenario text leaks into the validation report.
+    serialized = json.dumps(report)
+    assert "SECRET_IMPROVE" not in serialized
+    assert "SECRET_NOGAIN" not in serialized
+    assert "SECRET_UNSTRUCTURED" not in serialized
+
+    at_030, at_050 = report["thresholds"]
+    assert at_030["threshold"] == 0.30
+    assert at_030["retry_triggered_count"] == 0
+    assert at_030["retry_improved_rate_among_triggered"] is None
+    assert at_030["degraded_count"] == 0
+
+    assert at_050["threshold"] == 0.50
+    # q_improve (0.35) and q_no_gain (0.40) trigger; q_unstructured has no retry query; q_high (0.90) passes.
+    assert at_050["retry_triggered_count"] == 2
+    assert at_050["retry_trigger_rate"] == pytest.approx(0.5)
+    assert at_050["retry_improved_count"] == 1
+    assert at_050["retry_improved_rate_among_triggered"] == pytest.approx(0.5)
+    assert at_050["retry_kept_initial_count"] == 1
+    assert at_050["degraded_count"] == 0
+    assert at_050["mean_best_score_delta_triggered"] == pytest.approx((0.50 + 0.0) / 2)
+    assert at_050["mean_best_score_delta_all"] > 0.0
+    assert at_050["mean_confidence_delta_triggered"] > 0.0
