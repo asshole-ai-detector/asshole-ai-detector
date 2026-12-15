@@ -81,26 +81,35 @@ result = service.classify_verdict({"neutralized_scenario": "..."})
 
 ## Experiment & Calibration Results (Colab T4)
 
-> **Status:** Code, calibration pipeline, `classify_verdict` service, Colab notebook, and offline unit tests are complete. Run `notebooks/clf03_train_and_calibrate.ipynb` on a Colab T4 GPU with `artifacts/clf-01-scruples-v1` and `artifacts/data-semantic` (`manifest 3d9a3091…`) and record the measured metrics below before finalizing checkpoint selection.
+> **Status:** Complete. Both 512-token Colab T4 runs (`clf03-512-inv-sqrt-sampling` and `clf03-512-weighted-loss`) and their AITA development evaluations/calibrations (`artifacts/clf-01-scruples-v1`, `artifacts/data-semantic` manifest `3d9a3091…`) are finished. **`clf03-512-inv-sqrt-sampling`** is selected as the winning calibrated checkpoint ($T = 1.9131$, `probabilities_calibrated: true`).
 
 ### Scruples 512-Token Validation Comparison
 
 | Run | Sampling | Loss Weighting | Max Len | Epochs | Best Epoch | Val Accuracy | Val Macro-F1 (4 moral) | Val Macro-F1 (5 class) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `clf03-512-inv-sqrt-sampling` | `inverse-sqrt` | `none` | 512 | 3 | _pending GPU run_ | _pending_ | _pending_ | _pending_ |
-| `clf03-512-weighted-loss` | `natural` | `inverse-sqrt` | 512 | 3 | _pending GPU run_ | _pending_ | _pending_ | _pending_ |
+| `clf03-512-inv-sqrt-sampling` | `inverse-sqrt` | `none` | 512 | 3 | 3 | 0.6145 | 0.3797 | 0.3323 |
+| `clf03-512-weighted-loss` | `natural` | `inverse-sqrt` | 512 | 3 | 3 | 0.6511 | 0.4115 | 0.3292 |
 
-### AITA Development Evaluation & Calibration (Manifest `3d9a3091…`)
+### AITA Development Evaluation & Calibration — Winning Checkpoint (`clf03-512-inv-sqrt-sampling`, Manifest `3d9a3091…`)
 
-| Metric | Uncalibrated ($T = 1.0$) | Calibrated ($T = \text{fitted}$) |
+| Metric | Uncalibrated ($T = 1.0$) | Calibrated ($T = 1.9131$) |
 | --- | ---: | ---: |
-| Consensus dev accuracy (5-class argmax) | _pending GPU run_ | _unchanged by scaling_ |
-| Consensus dev 4-class moral macro-F1 | _pending GPU run_ | _unchanged by scaling_ |
-| Held-out dev calibration fold NLL | _pending GPU run_ | _pending GPU run_ |
-| Held-out dev calibration fold Brier score | _pending GPU run_ | _pending GPU run_ |
-| Held-out dev calibration fold ECE (10 bins) | _pending GPU run_ | _pending GPU run_ |
-| Dev stories truncated (> 512 tokens) | _pending GPU run_ | — |
-| `INFO` in top-2 count (consensus / disputed) | _pending GPU run_ | _pending GPU run_ |
+| Consensus dev accuracy (5-class argmax) | 0.6429 | _unchanged by scaling_ |
+| Consensus dev 4-class moral macro-F1 | 0.4434 | _unchanged by scaling_ |
+| Held-out dev calibration fold NLL | 1.1845 | 0.9674 |
+| Held-out dev calibration fold Brier score | 0.5426 | 0.5000 |
+| Held-out dev calibration fold ECE (10 bins) | 0.1939 | 0.0662 |
+| Dev stories truncated (> 512 tokens) | 183 / 500 (36.6%) | — |
+| `INFO` in top-2 count (consensus / disputed) | 0 / 406 &nbsp;/&nbsp; 0 / 94 | 0 / 406 &nbsp;/&nbsp; 0 / 94 |
+
+### AITA Dev Comparison & Checkpoint Selection Rationale
+
+| Run | Dev Acc | Dev Macro-F1 (4 moral) | NTA F1 | YTA F1 | ESH F1 | NAH F1 | Fitted $T$ | Calibrated NLL | Calibrated Brier | Calibrated ECE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `clf03-512-inv-sqrt-sampling` **(selected)** | **0.6429** | **0.4434** | **0.7738** | **0.4528** | **0.1304** | **0.4167** | 1.9131 | **0.9674** | **0.5000** | **0.0662** |
+| `clf03-512-weighted-loss` (ablation) | 0.6158 | 0.3934 | 0.7707 | 0.3924 | 0.0816 | 0.3288 | 1.4395 | 0.9748 | 0.5009 | 0.0902 |
+
+Although `clf03-512-weighted-loss` scored higher on Scruples validation (`val_macro_f1_moral` 0.4115 vs. 0.3797), **`clf03-512-inv-sqrt-sampling` generalized substantially better to AITA development data**, outperforming the weighted-loss ablation on consensus accuracy (+2.71 pp), 4-class moral macro-F1 (+5.00 pp), every individual moral class F1, and all post-calibration metrics (NLL, Brier, and ECE).
 
 ## Tests
 

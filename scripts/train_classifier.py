@@ -14,7 +14,7 @@ from asshole_ai_detector.classifier.data import (
     text_fingerprint,
 )
 from asshole_ai_detector.classifier.training import (
-    DEFAULT_CONFIG_PATH, 
+    DEFAULT_CONFIG_PATH,
     LABEL2ID,
     LABELS,
     LOSS_WEIGHTINGS,
