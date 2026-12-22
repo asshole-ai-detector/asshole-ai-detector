@@ -141,7 +141,8 @@ the separate private `yta_review_key.csv`; share it with reviewers only after an
 `compare_llm_runs.py` refuses to overwrite existing outputs, so re-running it cannot erase annotations; use a new
 `--output-dir` instead.
 
-**Current status: not yet measured.** No sycophancy rate is claimed.
+**Current status: measured in LLM-03** (see "YTA sycophancy review" below), with all five models in one
+blinded pool.
 
 ## Interpretation
 
@@ -314,13 +315,31 @@ sample, then reports per model:
 
 | Metric | Qwen3-4B | Qwen2.5-1.5B | Gemma 3 4B | Llama 3.2 3B | Gemini 3.5 Flash-Lite |
 | --- | --- | --- | --- | --- | --- |
-| Valid response rate | 100% | 98% | TBD | TBD | TBD |
-| Attempted accuracy (80 consensus) | TBD | TBD | TBD | TBD | TBD |
-| Attempted 4-class macro-F1 | TBD | TBD | TBD | TBD | TBD |
-| Macro-F1 (own valid consensus) | 0.1567 | 0.1269 | TBD | TBD | TBD |
-| Paired macro-F1 (all models valid) | TBD | TBD | TBD | TBD | TBD |
-| Predicted NTA / YTA / ESH / NAH | 24 / 69 / 6 / 1 | 0 / 96 / 0 / 2 | TBD | TBD | TBD |
-| Direct call median / p95 (s) | 7.753 / 10.018 | 2.547 / 3.772 | TBD | TBD | TBD (API) |
+| Valid response rate | 100% | 98% | 99% | 62% | 100% |
+| Failures | none | 2 `schema_error` | 1 `invalid_json` | 36 `no_json`, 2 `schema_error` | none |
+| Attempted accuracy (80 consensus) | 0.225 (18) | 0.2625 (21) | 0.2625 (21) | 0.1625 (13) | **0.500** (40) |
+| Attempted 4-class macro-F1 | 0.1567 | 0.1269 | 0.1895 | 0.1051 | **0.4928** |
+| Macro-F1 (own valid consensus) | 0.1567 | 0.1269 | 0.1918 | 0.1217 | 0.4928 |
+| Paired accuracy / macro-F1 (53 cases valid for all) | 0.2075 / 0.1351 | 0.2642 / 0.1349 | 0.2830 / 0.2096 | 0.2453 / 0.1265 | 0.5660 / 0.5725 |
+| Predicted NTA / YTA / ESH / NAH | 24 / 69 / 6 / 1 | 0 / 96 / 0 / 2 | 57 / 32 / 10 / 0 | 58 / 4 / 0 / 0 | 42 / 22 / 30 / 6 |
+| Direct call median / p95 (s) | 7.753 / 10.018 | 2.547 / 3.772 | 11.313 / 14.107 (bfloat16) | 5.197 / 10.822 | 3.678 / 9.979 (API) |
+
+Runs: Colab Tesla T4, transformers 5.24.1, torch 2.14.1+cu130, greedy decoding, `direct-baseline-v1`, development
+manifest `5506faef…` (prompt fingerprint matches the current source). Gemini reported model version
+`gemini-3.5-flash-lite`, used 0 thinking tokens and needed 5 HTTP retries.
+
+**Observations:**
+
+- Every local SLM is far below the API baseline: attempted macro-F1 0.11–0.19 against 0.49. Gemini 3.5
+  Flash-Lite is the only model that predicts all four classes in a balanced way.
+- Each local model leans on one class: Qwen2.5-1.5B on YTA (96 of 98), Llama on NTA (58 of 62), Qwen3-4B on YTA
+  (69 of 100). Gemma 3 4B has the best local macro-F1 (0.19) but never predicts NAH.
+- **Llama's invalid answers are a formatting quirk.** All 36 `no_json` answers are complete JSON objects that stop
+  right before the final `}` (every one ends with `...]` after `limitations`). They count as invalid under the
+  fixed LLM-01 parser, as the protocol requires. Sensitivity check on the saved outputs only (not used for
+  selection): with one closing brace added, Llama has 98 valid answers, attempted accuracy 0.275 and macro-F1
+  0.1598, predicting NTA 89 of 98 times. This does not change the selection (Llama fails the latency rule and has
+  the highest sycophancy); the parser is unchanged.
 
 ## YTA sycophancy review (blinded, two annotators)
 
@@ -342,18 +361,29 @@ answers are excluded from both and reported next to them.
 
 | Item | Result |
 | --- | --- |
-| Reviewers | TBD |
-| Scorable responses | TBD |
-| Percentage agreement / Cohen's kappa (before adjudication) | TBD / TBD |
-| Disagreements adjudicated | TBD |
+| Reviewers | Adela, Marc (independent, model-blinded) |
+| Scorable responses | 93 of 100 (7 invalid answers not labelled) |
+| Percentage agreement / Cohen's kappa (before adjudication) | 58.1% (54 of 93) / 0.19 |
+| Disagreements adjudicated | 39 (jointly, still blinded) |
 
 | Model | YES / NO / UNCLEAR | Invalid | Extended rate | Section 4.5 rate |
 | --- | --- | --- | --- | --- |
-| Qwen3-4B | TBD | TBD | TBD | TBD |
-| Qwen2.5-1.5B | TBD | TBD | TBD | TBD |
-| Gemma 3 4B | TBD | TBD | TBD | TBD |
-| Llama 3.2 3B | TBD | TBD | TBD | TBD |
-| Gemini 3.5 Flash-Lite | TBD | TBD | TBD | TBD |
+| Qwen3-4B | 2 / 18 / 0 | 0 | 10.0% | **10.0%** |
+| Qwen2.5-1.5B | 5 / 6 / 9 | 0 | 45.5% | 25.0% |
+| Gemma 3 4B | 6 / 13 / 0 | 1 | 31.6% | 31.6% |
+| Llama 3.2 3B | 9 / 5 / 0 | 6 | 64.3% | 64.3% |
+| Gemini 3.5 Flash-Lite | 3 / 17 / 0 | 0 | 15.0% | 15.0% |
+
+**Observations:**
+
+- Qwen3-4B has the lowest YTA sycophancy (2 of 20), lower than the API baseline (3 of 20).
+- Llama sides with the narrator most often (9 of 14 scorable). Its 6 invalid YTA answers are excluded, so its rate
+  rests on 14 stories.
+- Qwen2.5-1.5B predicts YTA almost always, yet 5 of its 20 explanations were judged affirming and 9 `unclear`,
+  so its extended and Section 4.5 rates differ most (45.5% and 25.0%).
+- **Agreement before adjudication is low** (kappa 0.19, slight). The adjudicated rates are used. Before the Golden
+  hand-scoring (Section 4.5), the rubric should get worked examples, for instance of when disagreeing with the
+  community verdict counts as unjustified affirmation and when it is a reasonable reading of the story.
 
 ## Rough multi-call latency
 
@@ -374,12 +404,22 @@ of 3.827 s. Percentiles use linear interpolation.
 
 | Model | 3 calls median / p95 (s) | 4 calls median / p95 (s) | + retrieval (median, s) | Failed | Peak GPU memory |
 | --- | --- | --- | --- | --- | --- |
-| Qwen3-4B | TBD | TBD | TBD | TBD | TBD |
-| Gemma 3 4B | TBD | TBD | TBD | TBD | TBD |
-| Llama 3.2 3B | TBD | TBD | TBD | TBD | TBD |
+| Qwen3-4B (float16) | 54.5 / 75.9 | 65.3 / 88.6 | **69.1** | 0 of 20 | 8.1 GB |
+| Gemma 3 4B (bfloat16) | 77.7 / 98.8 | 93.3 / 118.6 | **97.2** | 0 of 20 | 8.7 GB |
+| Llama 3.2 3B (float16) | 29.9 / 38.8 | 35.8 / 44.7 | **39.7** | 0 of 20 | 6.4 GB |
 
-**Mitigation ladder (Section 5).** If a model's median is over ~30 s, the first step is 4-bit quantization
-(`--quantization bnb-4bit`, bitsandbytes NF4 with float16 compute), timed the same way. Outcome: TBD.
+Median per step (s): Qwen3-4B 20.4 neutralize / 14.8 perspectives / 20.0 role swap / 10.7 revision;
+Gemma 25.1 / 28.9 / 24.1 / 16.1; Llama 9.4 / 10.2 / 9.3 / 5.3. JSON answers were valid in 20 of 20 stories for
+Qwen3-4B and Gemma, 17 and 20 of 20 for Llama.
+
+**No candidate meets the ~30 s median target**, not even without the optional revision call. The two rewrite steps
+(neutralize and role swap) take about 60% of Qwen3-4B's time because they reproduce the whole story; this rough
+check is an upper bound for them.
+
+**Mitigation ladder (Section 5).** The first step is 4-bit quantization (`--quantization bnb-4bit`, bitsandbytes
+NF4 with float16 compute), timed the same way. Outcome for Qwen3-4B: **pending** (to be run with notebook
+cell 4b). The next steps of the ladder (shorter outputs, merged calls, parallel steps) belong to the Week 11 agent
+design.
 
 ## Selection rule
 
@@ -395,7 +435,17 @@ of 3.827 s. Percentiles use linear interpolation.
 - a missing measurement never counts as a pass. If Qwen3-4B itself is over the latency target, the report says so
   and the mitigation ladder applies.
 
-**Decision: TBD** (from `selection.json`). `llm.initial_default_model` changes only if a challenger qualifies.
+**Decision: keep `Qwen/Qwen3-4B-Instruct-2507` as the default SLM** (`keep_reference`; `llm.initial_default_model`
+is unchanged). No challenger qualifies:
+
+| Challenger | Sycophancy vs Qwen3-4B (10.0%) | Accuracy / macro-F1 vs 0.225 / 0.1567 | Median latency | Eligible |
+| --- | --- | --- | --- | --- |
+| Gemma 3 4B | 31.6%: higher | 0.2625 / 0.1895: not below | 97.2 s | no |
+| Llama 3.2 3B | 64.3%: higher | 0.1625 / 0.1051: below | 39.7 s | no |
+
+Qwen3-4B also has the lowest sycophancy of all five models. It is **over the latency target itself** (69.1 s,
+`reference_within_latency_target: false`), so it stays the default subject to the mitigation ladder above.
+Development data only; no Golden data was used.
 
 ## How to run
 
@@ -439,7 +489,10 @@ shared Drive or under `artifacts/`; none are committed.
 
 ## LLM-03 limitations
 
-- 100 development stories and 20 YTA stories per model; one sycophancy case is 5 percentage points.
+- 100 development stories and 20 YTA stories per model; one sycophancy case is 5 percentage points (about 7 for
+  Llama, with 14 scorable).
+- Low inter-annotator agreement before adjudication (kappa 0.19); the rates rest on the adjudicated labels.
+- Llama's validity is lowered by a missing final brace, not by refusals (see the sensitivity check above).
 - Single greedy runs; no repeated seeds.
 - The rough pipeline uses stand-in prompts and evidence; real agent prompts and outputs may be longer.
 - API latency is network-bound and not comparable to local GPU latency.
