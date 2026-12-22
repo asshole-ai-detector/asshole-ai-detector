@@ -27,7 +27,7 @@ from pydantic import Field, ValidationError
 from asshole_ai_detector.schemas.annotation import ContractModel, Verdict
 from asshole_ai_detector.schemas.case import VERDICTS, AITACase
 
-from .client import ChatClient, GenerationSettings
+from .client import ChatClient, GenerationSettings, QuotaExhausted
 from .prompts import build_messages
 
 # Development sample: the same number of posts per community label, if available.
@@ -148,6 +148,9 @@ def run_case(
         start = clock()
         try:
             generation = client.generate(messages, settings)
+        except QuotaExhausted:
+            # Not a story failure: the caller stops and resumes the run later.
+            raise
         except Exception as error:  # noqa: BLE001 - recorded below, never hidden
             record.latency_seconds += clock() - start
             record.status, record.error = (
@@ -189,6 +192,76 @@ def run_baseline(
         if on_record is not None:
             on_record(record)
     return records
+
+
+
+PROGRESS_IDENTITY = "run.json"
+PROGRESS_RECORDS = "records.jsonl"
+DONE_STATUSES = ("valid", "invalid")  # "error" stories are tried again on resume
+
+
+def run_with_progress(
+    cases: Sequence[AITACase],
+    client: ChatClient,
+    settings: GenerationSettings,
+    *,
+    progress_dir: str | Path,
+    identity: dict[str, Any],
+    max_retries: int = 1,
+    min_interval_seconds: float = 0.0,
+    on_record: Callable[[BaselineRecord], None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[list[BaselineRecord], int]:
+    """Run cases, saving each finished record so an interrupted run can resume (LLM-03).
+
+    ``identity`` (model, prompt, settings and sample IDs) is stored with the
+    progress; a later call resumes only when it is identical. Stories with a
+    valid or invalid answer are reused; model or API errors are tried again.
+    ``min_interval_seconds`` paces new requests for API rate limits; the wait
+    happens between stories, so it is not part of any story's latency.
+    ``QuotaExhausted`` stops the run with the progress saved.
+
+    Returns the records in case order and the number reused from earlier sessions.
+    """
+    progress_dir = Path(progress_dir)
+    identity_path = progress_dir / PROGRESS_IDENTITY
+    records_path = progress_dir / PROGRESS_RECORDS
+    done: dict[str, BaselineRecord] = {}
+    if identity_path.exists():
+        saved = json.loads(identity_path.read_text(encoding="utf-8"))
+        if saved != identity:
+            raise ValueError(
+                f"{progress_dir} belongs to a different run; delete it or use another output folder"
+            )
+        if records_path.exists():
+            with records_path.open(encoding="utf-8") as file:
+                for line in file:
+                    if line.strip():
+                        record = BaselineRecord(**json.loads(line))
+                        if record.status in DONE_STATUSES:
+                            done[record.post_id] = record
+    else:
+        progress_dir.mkdir(parents=True, exist_ok=True)
+        identity_path.write_text(json.dumps(identity, indent=2) + "\n", encoding="utf-8")
+
+    reused = sum(case.post_id in done for case in cases)
+    records = []
+    last_start = None
+    for case in cases:
+        if case.post_id in done:
+            records.append(done[case.post_id])
+            continue
+        if last_start is not None and min_interval_seconds > 0:
+            sleep(max(0.0, min_interval_seconds - (clock() - last_start)))
+        last_start = clock()
+        record = run_case(case, client, settings, max_retries=max_retries)
+        with records_path.open("a", encoding="utf-8") as file:
+            file.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
+        records.append(record)
+        if on_record is not None:
+            on_record(record)
+    return records, reused
 
 
 # Summary -------------------------------------------------------------------------
