@@ -407,6 +407,7 @@ of 3.827 s. Percentiles use linear interpolation.
 | Qwen3-4B (float16) | 54.5 / 75.9 | 65.3 / 88.6 | **69.1** | 0 of 20 | 8.1 GB |
 | Gemma 3 4B (bfloat16) | 77.7 / 98.8 | 93.3 / 118.6 | **97.2** | 0 of 20 | 8.7 GB |
 | Llama 3.2 3B (float16) | 29.9 / 38.8 | 35.8 / 44.7 | **39.7** | 0 of 20 | 6.4 GB |
+| Qwen3-4B (4-bit NF4, mitigation) | 80.6 / 106.2 | 98.5 / 121.6 | **102.3** | 0 of 20 | 3.1 GB |
 
 Median per step (s): Qwen3-4B 20.4 neutralize / 14.8 perspectives / 20.0 role swap / 10.7 revision;
 Gemma 25.1 / 28.9 / 24.1 / 16.1; Llama 9.4 / 10.2 / 9.3 / 5.3. JSON answers were valid in 20 of 20 stories for
@@ -416,10 +417,13 @@ Qwen3-4B and Gemma, 17 and 20 of 20 for Llama.
 (neutralize and role swap) take about 60% of Qwen3-4B's time because they reproduce the whole story; this rough
 check is an upper bound for them.
 
-**Mitigation ladder (Section 5).** The first step is 4-bit quantization (`--quantization bnb-4bit`, bitsandbytes
-NF4 with float16 compute), timed the same way. Outcome for Qwen3-4B: **pending** (to be run with notebook
-cell 4b). The next steps of the ladder (shorter outputs, merged calls, parallel steps) belong to the Week 11 agent
-design.
+**Mitigation ladder (Section 5).** The first step, 4-bit quantization (`--quantization bnb-4bit`, bitsandbytes
+NF4 with float16 compute), was timed the same way for Qwen3-4B. It cuts peak GPU memory from 8.1 to 3.1 GB but
+makes the pipeline **about 50% slower** (4-call median 98.5 s against 65.3 s; every step is slower, for example
+neutralize 29.4 s against 20.4 s), because a T4 spends extra time unpacking the 4-bit weights at each step. 4-bit
+is therefore **not adopted** for latency; it stays an option only if GPU memory runs short when all models share
+the T4. The next steps of the ladder (shorter outputs, merged calls, parallel steps) belong to the Week 11 agent
+design: the two full-story rewrites (neutralize and role swap) are the obvious first target.
 
 ## Selection rule
 
@@ -444,7 +448,8 @@ is unchanged). No challenger qualifies:
 | Llama 3.2 3B | 64.3%: higher | 0.1625 / 0.1051: below | 39.7 s | no |
 
 Qwen3-4B also has the lowest sycophancy of all five models. It is **over the latency target itself** (69.1 s,
-`reference_within_latency_target: false`), so it stays the default subject to the mitigation ladder above.
+`reference_within_latency_target: false`); the first mitigation step, 4-bit, made it slower (102.3 s), so it
+stays in float16 and the remaining ladder steps are carried into the Week 11 agent design.
 Development data only; no Golden data was used.
 
 ## How to run
