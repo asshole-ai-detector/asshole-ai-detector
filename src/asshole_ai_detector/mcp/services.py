@@ -6,9 +6,33 @@ from pydantic import BaseModel
 
 from .contracts import ToolContract
 
+# Fixed public messages per unavailability reason; never exception text.
+UNAVAILABLE_MESSAGES = {
+    "not_bound": "No available implementation for this tool.",
+    "loading": "The backend is still loading; retry shortly.",
+    "load_failed": "The backend failed to load; check the server log and configuration.",
+    "remote_unreachable": "The remote inference service is unreachable.",
+}
+
 
 class ServiceUnavailable(Exception):
-    """The requested service is not configured or is temporarily unavailable."""
+    """The requested service is not configured or is temporarily unavailable.
+
+    ``reason`` selects a fixed public message; any other value (or exception
+    text) is never shown to clients.
+    """
+
+    def __init__(self, reason: str = "not_bound") -> None:
+        super().__init__(reason)
+        self.reason = reason if reason in UNAVAILABLE_MESSAGES else "not_bound"
+
+
+class ServiceTimeout(Exception):
+    """A bound backend did not answer within the tool timeout (MCP-02)."""
+
+
+class BackendError(Exception):
+    """A bound backend failed (model, index or remote error); details stay in logs."""
 
 
 class InvalidServiceOutput(Exception):

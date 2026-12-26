@@ -1,6 +1,6 @@
-# MCP-01: local server and typed tool interfaces
+# MCP-01 / MCP-02: local server, typed tool interfaces and live tools
 
-This implements the Week 9 foundation in [Issue #43](https://github.com/asshole-ai-detector/asshole-ai-detector/issues/43), following [Milestone 2 §§4.3–4.4 and 6](../asshole-ai-detector-milestone-2.md), [ARCH-01](https://github.com/asshole-ai-detector/asshole-ai-detector/issues/3), and [ARCH-02](../architecture/technical-specifications.md). It provides working discovery, validation and a synthetic smoke operation. **None of the six production services is connected.** Existing classifier/retrieval code elsewhere does not make these MCP tools operational.
+This implements the Week 9 foundation in [Issue #43](https://github.com/asshole-ai-detector/asshole-ai-detector/issues/43), following [Milestone 2 §§4.3–4.4 and 6](../asshole-ai-detector-milestone-2.md), [ARCH-01](https://github.com/asshole-ai-detector/asshole-ai-detector/issues/3), and [ARCH-02](../architecture/technical-specifications.md). It provides working discovery, validation and a synthetic smoke operation. **MCP-02** ([Issue #61](https://github.com/asshole-ai-detector/asshole-ai-detector/issues/61)) adds the first two live tools, `classify_verdict` and `retrieve_similar_cases`, when the server is started with a backend for them (see [MCP-02: live tools](#mcp-02-live-tools)). The other four tools stay unavailable until Week 11.
 
 ## Setup and execution
 
@@ -61,12 +61,12 @@ All models below come from `src/asshole_ai_detector/schemas/tools.py`. Inputs ar
 
 | Tool | Purpose | Input model | Output model | Current availability |
 |---|---|---|---|---|
-| `classify_verdict` | Calibrated five-class classifier | `ClassifyVerdictInput` | `ClassifyVerdictOutput` | Unavailable |
-| `neutralize_narrative` | Reduce loaded language, preserve facts | `NeutralizeNarrativeInput` | `NeutralizeNarrativeOutput` | Unavailable |
-| `retrieve_similar_cases` | Retrieve/rerank precedents and statistics | `RetrieveSimilarCasesInput` | `RetrieveSimilarCasesOutput` | Unavailable |
-| `generate_counter_perspective` | Grounded perspectives and preliminary explanation | `GenerateCounterPerspectiveInput` | `GenerateCounterPerspectiveOutput` | Unavailable |
-| `check_sycophancy_and_bias` | Role swap, grounding and agreement checks | `CheckSycophancyAndBiasInput` | `CheckSycophancyAndBiasOutput` | Unavailable |
-| `assess_verdict_uncertainty` | Uncertainty tier and clarification metadata | `AssessVerdictUncertaintyInput` | `AssessVerdictUncertaintyOutput` | Unavailable |
+| `classify_verdict` | Calibrated five-class classifier | `ClassifyVerdictInput` | `ClassifyVerdictOutput` | Live with a configured backend (MCP-02) |
+| `neutralize_narrative` | Reduce loaded language, preserve facts | `NeutralizeNarrativeInput` | `NeutralizeNarrativeOutput` | Unavailable (Week 11) |
+| `retrieve_similar_cases` | Retrieve/rerank precedents and statistics | `RetrieveSimilarCasesInput` | `RetrieveSimilarCasesOutput` | Live with a configured backend (MCP-02) |
+| `generate_counter_perspective` | Grounded perspectives and preliminary explanation | `GenerateCounterPerspectiveInput` | `GenerateCounterPerspectiveOutput` | Unavailable (Week 11) |
+| `check_sycophancy_and_bias` | Role swap, grounding and agreement checks | `CheckSycophancyAndBiasInput` | `CheckSycophancyAndBiasOutput` | Unavailable (Week 11) |
+| `assess_verdict_uncertainty` | Uncertainty tier and clarification metadata | `AssessVerdictUncertaintyInput` | `AssessVerdictUncertaintyOutput` | Unavailable (Week 11) |
 
 Every unavailable tool first validates its input, then returns `service_unavailable`. This includes the deterministic uncertainty tool: its rules and thresholds have not been implemented here.
 
@@ -110,7 +110,7 @@ Tool errors intentionally omit raw inputs, arbitrary field names, environment va
 - **Protocol parse errors:** remove stdout prints from service adapters; use stderr logging. Do not merge stderr into stdout.
 - **Discovery lacks `demo_echo`:** normal server mode intentionally lists only six tools. The smoke client enables its own demo process.
 - **Timeout or early process exit:** verify the module startup command and interpreter, inspect stderr, and run the focused tests. Do not compensate with arbitrary sleeps.
-- **Unavailable classifier/retrieval:** expected; Week 10 integration is separate work. There is no model download or private-data prerequisite for MCP-01.
+- **Unavailable classifier/retrieval:** start the server with their backend options (MCP-02 below). Without them both tools return `service_unavailable`, never a fallback result.
 
 ## Local versus Colab boundary
 
@@ -118,11 +118,116 @@ Tool errors intentionally omit raw inputs, arbitrary field names, environment va
 
 MCP-02 / Week 10 will connect actual classifier and retrieval services. Week 11 covers the remaining services and controlled agent workflow. Model downloads, inference, threshold tuning, final assessments and UI/controller integration remain outside MCP-01.
 
+## MCP-02: live tools
+
+`classify_verdict` delegates to the CLF-03 calibrated `ClassifierService` (`classifier/predict.py`) and
+`retrieve_similar_cases` to the RAG-06 `RetrievalService` (`rag/retrieval.py`). Each one is bound only when its
+backend is configured on the command line; nothing is enabled implicitly. The MCP layer validates the input
+(`ClassifyVerdictInput`, `RetrieveSimilarCasesInput`) before the backend runs and the output
+(`ClassifyVerdictOutput`, `RetrieveSimilarCasesOutput`) before it returns, so the success payload is identical
+for every backend. The four Week 11 tools cannot be bound by any option, and index building (`build_index.py`)
+is not an MCP tool.
+
+The local backends need the CLF-03 (#66) and RAG-06 (#67) code on `main`.
+
+### Run with local models and index
+
+```bash
+uv sync --locked --group mcp --group classifier --group index --group rag
+
+uv run --no-sync python -m asshole_ai_detector.mcp.server \
+  --classifier-checkpoint artifacts/classifier/clf03-512-inv-sqrt-sampling/best \
+  --prepared-dir artifacts/data-semantic \
+  --index-root artifacts/rag-02 \
+  --semantic-audit artifacts/golden-semantic/semantic_selection_audit.json \
+  --log-level INFO
+```
+
+- `--classifier-checkpoint` must point to a **calibrated** checkpoint: loading fails closed otherwise
+  (`require_calibrated=True`).
+- `--prepared-dir`, `--index-root` (and `--semantic-audit` for the leakage-guarded index) are the same values used
+  to build the index; `open_index` verifies the generation before any query. The log records the index build ID
+  and whether it is evaluation-safe.
+- Default `parameters` in a `retrieve_similar_cases` call use the RAG values in `configs/default.yaml`
+  (`--config` selects another file); explicitly different parameters are kept.
+- Either backend can be configured alone. `--device` selects `cuda`, `cpu` or `auto`.
+
+Models and the index load **in the background** after the server starts, so discovery answers at once. A call
+made while a backend is still loading waits within its timeout and then returns `service_unavailable` with the
+message that the backend is still loading. A backend that fails to load returns `service_unavailable` for every
+call (the reason is in the server log). Calls to one backend run one at a time.
+
+### Remote inference adapter (ARCH-02 Section 8)
+
+```bash
+export MCP_REMOTE_TOKEN=...   # never commit it
+uv run --no-sync python -m asshole_ai_detector.mcp.server \
+  --classifier-remote https://<inference-host> \
+  --retrieval-remote https://<inference-host>
+```
+
+The adapter sends `POST {base_url}/tools/{tool_name}` with the tool input as JSON, `Authorization: Bearer
+$MCP_REMOTE_TOKEN` (`--remote-token-env` names another variable) and `X-Request-ID`. The response must be the
+tool's output contract as JSON; it is validated before it is returned. HTTPS is required (plain HTTP only for
+`localhost`). HTTP 502/503/504 and connection errors become `service_unavailable` (remote unreachable); other
+HTTP errors and invalid responses become `backend_error`. No remote service is deployed yet: the Colab side and
+its feasibility check remain the ARCH-02 Section 8 follow-up.
+
+### Timeouts, errors and logs
+
+Every call has a server-side timeout (`--tool-timeout`, default 120 s). Tool errors keep the MCP-01 envelope and
+add a request ID:
+
+```json
+{"code": "timeout", "message": "The backend did not answer in time.", "request_id": "3f2c..."}
+```
+
+| Code | Meaning |
+|---|---|
+| `invalid_input` | Arguments do not satisfy the input contract |
+| `service_unavailable` | No backend configured, still loading, failed to load, or remote unreachable (fixed message per case) |
+| `timeout` | The backend did not answer within `--tool-timeout` |
+| `backend_error` | The model, index or remote service failed; details only in the server log |
+| `internal_error` | The backend returned a result that does not satisfy the output contract |
+
+Successful results carry the same request ID in MCP `_meta`, outside `structuredContent`. With `--log-level INFO`
+the server logs one line per call to stderr: `tool=... request_id=... status=... latency_ms=...`. Logs never
+contain arguments, scenario text, exception messages or tokens.
+
+### Typed client helpers
+
+```python
+from asshole_ai_detector.mcp.client import LiveToolsClient, ToolCallError, server_parameters
+
+parameters = server_parameters(server_args=[
+    "--classifier-checkpoint", "artifacts/classifier/clf03-512-inv-sqrt-sampling/best",
+    "--prepared-dir", "artifacts/data-semantic", "--index-root", "artifacts/rag-02",
+    "--semantic-audit", "artifacts/golden-semantic/semantic_selection_audit.json",
+])
+async with LiveToolsClient(parameters, timeout=120) as tools:
+    print(await tools.available_tools())               # {tool name: advertised as bound}
+    verdict = await tools.classify_verdict("Neutralized scenario ...")   # ClassifyVerdictOutput
+    evidence = await tools.retrieve_similar_cases("Neutralized scenario ...")  # RetrieveSimilarCasesOutput
+```
+
+Inputs are validated before sending and outputs against the shared contracts. Any failure raises
+`ToolCallError` with `code` (the server codes above, or `client_timeout`, `protocol_error`, `invalid_output`),
+`message` and `request_id`.
+
+### MCP-02 tests
+
+`tests/unit/test_mcp_live_tools.py` (in-memory protocol) and `tests/integration/test_mcp_live_stdio.py` (real
+stdio subprocesses through the test-only `tests/integration/fake_live_server.py`) cover discovery, schema-valid
+calls, malformed input, backend timeouts and failures, loading states, one-call-at-a-time execution, the remote
+adapter (auth, HTTPS rule, error mapping), Week 11 tools staying unavailable, sanitized logs and the typed client.
+They use synthetic services only: no model downloads, index, network or GPU.
+
 ## Verification
 
 ```bash
 uv sync --locked
-uv run pytest tests/unit/test_mcp_contracts.py tests/integration/test_mcp_stdio.py
+uv run pytest tests/unit/test_mcp_contracts.py tests/integration/test_mcp_stdio.py \
+  tests/unit/test_mcp_live_tools.py tests/integration/test_mcp_live_stdio.py
 uv run pytest
 uv run ruff check .
 uv run ruff format --check src/asshole_ai_detector/mcp tests/unit/test_mcp_contracts.py tests/integration/test_mcp_stdio.py
