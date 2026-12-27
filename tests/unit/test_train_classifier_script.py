@@ -97,3 +97,17 @@ def test_unchecked_overlap_fails_unless_explicitly_allowed(tmp_path, capsys):
     )
     assert info["aita_overlap"]["status"] == "not_checked"
     assert "WARNING" in capsys.readouterr().out
+
+
+def test_resolve_device_handles_auto_cpu_and_missing_cuda():
+    from types import SimpleNamespace
+
+    cpu_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
+    gpu_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True))
+
+    assert train_classifier.resolve_device("auto", cpu_torch) == "cpu"
+    assert train_classifier.resolve_device("auto", gpu_torch) == "cuda"
+    assert train_classifier.resolve_device("cpu", gpu_torch) == "cpu"
+    with pytest.raises(RuntimeError, match="CUDA not detected"):
+        train_classifier.resolve_device("cuda", cpu_torch)
+
