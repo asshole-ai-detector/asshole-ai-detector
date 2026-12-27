@@ -2,6 +2,8 @@
 """LLM-02: compare two saved direct-baseline runs on identical data."""
 
 import json
+from collections.abc import Iterable, Mapping
+from hashlib import sha256
 from pathlib import Path
 from random import Random
 
@@ -16,6 +18,17 @@ def read_run(directory: str | Path):
     config = json.loads(config_path.read_text(encoding="utf-8"))
     records = load_records(directory)
     return config, records
+
+
+def review_pool_id(key: Iterable[Mapping[str, str]]) -> str:
+    """Fingerprint of a blinded review pool: every (response_id, post_id, model).
+
+    Written into comparison.json and recomputed from the private key when
+    scoring, so sheets, key, scores and comparison can only be combined when
+    they come from the same pool.
+    """
+    rows = sorted((row["response_id"], row["post_id"], row["model"]) for row in key)
+    return sha256(json.dumps(rows).encode("utf-8")).hexdigest()
 
 
 def macro_f1(pairs):
@@ -401,5 +414,6 @@ def compare_many(run_dirs, *, require_current_prompt=True):
         "paired_valid_consensus_count": len(common),
         "models": models,
         "yta_review_responses": len(review_rows),
+        "review_pool_id": review_pool_id(review_key),
     }
     return report, review_rows, review_key

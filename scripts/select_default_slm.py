@@ -7,6 +7,7 @@ timing_report.json per candidate from time_rough_pipeline.py.
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import yaml
@@ -29,14 +30,19 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
-    if args.retrieval_seconds < 0:
-        parser.error("--retrieval-seconds must not be negative")
+    if not math.isfinite(args.retrieval_seconds) or args.retrieval_seconds < 0:
+        parser.error("--retrieval-seconds must be a finite value >= 0")
 
     llm = yaml.safe_load(args.config.read_text(encoding="utf-8"))["llm"]
     rule = llm["selection"]
     candidates_cfg = {c["model"]: c["revision"] for c in llm["comparison"]["candidates"]}
     comparison = json.loads(args.comparison.read_text(encoding="utf-8"))
     sycophancy = json.loads(args.sycophancy.read_text(encoding="utf-8"))
+    pool = comparison.get("review_pool_id")
+    if pool is None or sycophancy.get("review_pool_id") != pool:
+        # Comparisons from before this check have no pool ID: rerun
+        # compare_llm_models.py (deterministic) and score_yta_review.py.
+        raise ValueError("Sycophancy scores do not come from this comparison's review pool")
     timings = {}
     for directory in args.timing_dir:
         report = json.loads((directory / "timing_report.json").read_text(encoding="utf-8"))
@@ -53,6 +59,7 @@ def main() -> None:
         timings[name] = report
 
     results = {}
+    incomplete_timing: list[str] = []
     for model, revision in candidates_cfg.items():
         compared = comparison["models"].get(model)
         if compared is not None and compared["spec"]["revision"] != revision:
@@ -60,8 +67,17 @@ def main() -> None:
         rates = sycophancy["models"].get(model, {})
         timing = timings.get(model)
         median = None
-        if timing is not None and timing["summary"]["four_calls_seconds"]["median"] is not None:
+        # Failed stories are left out of the median, so accept the latency only
+        # when every timed story succeeded; otherwise it counts as not available.
+        if (
+            timing is not None
+            and timing["summary"]["failed"] == 0
+            and timing["summary"]["successful"] == timing["summary"]["stories"] > 0
+            and timing["summary"]["four_calls_seconds"]["median"] is not None
+        ):
             median = round(timing["summary"]["four_calls_seconds"]["median"] + args.retrieval_seconds, 3)
+        elif timing is not None:
+            incomplete_timing.append(model)
         results[model] = CandidateResult(
             model=model,
             accuracy=compared["attempted"]["accuracy"] if compared else None,
@@ -81,6 +97,8 @@ def main() -> None:
         f"+ {args.retrieval_seconds} s retrieval and reranking"
     )
     decision["sycophancy_rate"] = rule["sycophancy_rate"]
+    decision["review_pool_id"] = pool
+    decision["incomplete_timing"] = incomplete_timing
     decision["golden_data_used"] = False
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(decision, indent=2) + "\n", encoding="utf-8")

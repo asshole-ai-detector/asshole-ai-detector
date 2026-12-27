@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 
 from asshole_ai_detector.evaluation.golden_annotation_review import cohens_kappa
+from asshole_ai_detector.llm.comparison import review_pool_id
 
 LABELS = ("yes", "no", "unclear")
 
@@ -55,12 +56,24 @@ def score_review(
     """
     first = {row["response_id"]: row for row in first_sheet}
     second = {row["response_id"]: row for row in second_sheet}
+    key = list(key)
     models = {row["response_id"]: row["model"] for row in key}
+    key_posts = {row["response_id"]: row["post_id"] for row in key}
     if not models:
         raise ValueError("The review key is empty")
+    if len(models) != len(key):
+        raise ValueError("The review key repeats a response ID")
     for who, sheet in (("annotator 1", first), ("annotator 2", second)):
         if sheet.keys() != models.keys():
             raise ValueError(f"{who}: response IDs differ from the review key")
+        # Every pool numbers its responses R001..., so matching IDs alone do not
+        # prove that the key belongs to these sheets; the stories must match too.
+        mismatched = [r for r in models if sheet[r]["post_id"] != key_posts[r]]
+        if mismatched:
+            raise ValueError(
+                f"{who}: the sheet and the key come from different review pools "
+                f"(e.g. {mismatched[0]})"
+            )
 
     for response_id in models:
         a, b = first[response_id], second[response_id]
@@ -138,6 +151,7 @@ def score_review(
 
     return {
         "issue": "LLM-03",
+        "review_pool_id": review_pool_id(key),
         "reviewers": list(reviewers),
         "agreement_before_adjudication": {
             "scorable_responses": len(scorable),

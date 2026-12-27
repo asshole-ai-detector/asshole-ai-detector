@@ -14,6 +14,7 @@ macro-F1, then the lower latency. Missing measurements never count as a pass.
 Golden data is never an input.
 """
 
+import math
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 
@@ -30,6 +31,20 @@ class CandidateResult:
     sycophancy_rate: float | None
     median_latency_seconds: float | None
 
+    def __post_init__(self) -> None:
+        # NaN compares False with everything, so it could slip past the rule.
+        for name in ("accuracy", "macro_f1", "sycophancy_rate"):
+            value = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool) or not math.isfinite(value) or not 0 <= value <= 1
+            ):
+                raise ValueError(f"{self.model}: {name} must be a finite value in [0, 1]")
+        latency = self.median_latency_seconds
+        if latency is not None and (
+            isinstance(latency, bool) or not math.isfinite(latency) or latency < 0
+        ):
+            raise ValueError(f"{self.model}: median latency must be a finite value >= 0")
+
 
 def select_default(
     candidates: Mapping[str, CandidateResult],
@@ -41,7 +56,12 @@ def select_default(
     """Apply the rule and explain the outcome for every model."""
     if reference_model not in candidates:
         raise ValueError(f"Missing results for the reference model {reference_model}")
-    if not 0 <= min_improvement < 1 or latency_target_seconds <= 0:
+    if (
+        not math.isfinite(min_improvement)
+        or not math.isfinite(latency_target_seconds)
+        or not 0 <= min_improvement < 1
+        or latency_target_seconds <= 0
+    ):
         raise ValueError("Invalid selection settings")
     reference = candidates[reference_model]
 
@@ -69,7 +89,9 @@ def select_default(
                 reasons.append(f"{metric} not available")
             elif value < baseline - _EPSILON:
                 reasons.append(f"{metric} below the reference")
-        if not within_latency(result):
+        if result.median_latency_seconds is None:
+            reasons.append("median latency not available")
+        elif not within_latency(result):
             reasons.append(f"median latency not within {latency_target_seconds:g} s")
         checks[name] = {"eligible": not reasons, "reasons": reasons}
         if not reasons:

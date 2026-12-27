@@ -445,6 +445,14 @@ design: the two full-story rewrites (neutralize and role swap) are the obvious f
 - a missing measurement never counts as a pass. If Qwen3-4B itself is over the latency target, the report says so
   and the mitigation ladder applies.
 
+The script only combines compatible artifacts: the sycophancy scores must carry the comparison's `review_pool_id`
+(a fingerprint of every response ID, story and model in the blinded pool, recomputed from the key when scoring),
+each timing folder must match the configured model revision and the comparison's development manifest, with one
+folder per model, and every metric must be finite and in range. A timing run with any failed story gives no latency
+(`incomplete_timing`), because failed stories are left out of its median. Scoring also refuses a key whose stories
+do not match the annotation sheets. Comparisons made before the pool ID existed need `compare_llm_models.py` and
+`score_yta_review.py` rerun (both deterministic, no model calls) before `select_default_slm.py`.
+
 **Decision: keep `Qwen/Qwen3-4B-Instruct-2507` as the default SLM** (`keep_reference`; `llm.initial_default_model`
 is unchanged). No challenger qualifies:
 

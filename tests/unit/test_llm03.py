@@ -654,15 +654,19 @@ SELECT_SCRIPT = ROOT / "scripts/select_default_slm.py"
 QWEN = ("Qwen/Qwen3-4B-Instruct-2507", "cdbee75f17c01a7cc42f958dc650907174af0554")
 
 
-def write_selection_inputs(tmp_path, timings):
+def write_selection_inputs(
+    tmp_path, timings, *, pool="pool-1", sycophancy_pool="pool-1", rate=0.1, failed=0
+):
     comparison = {
         "data_manifest_id": "manifest-1",
+        "review_pool_id": pool,
         "models": {
             QWEN[0]: {"spec": {"revision": QWEN[1]}, "attempted": {"accuracy": 0.2, "macro_f1": 0.15}}
         },
     }
     (tmp_path / "comparison.json").write_text(json.dumps(comparison))
-    (tmp_path / "syc.json").write_text(json.dumps({"models": {QWEN[0]: {"section_4_5_rate": 0.1}}}))
+    sycophancy = {"review_pool_id": sycophancy_pool, "models": {QWEN[0]: {"section_4_5_rate": rate}}}
+    (tmp_path / "syc.json").write_text(json.dumps(sycophancy))
     dirs = []
     for number, (revision, manifest) in enumerate(timings):
         directory = tmp_path / f"timing{number}"
@@ -670,7 +674,12 @@ def write_selection_inputs(tmp_path, timings):
         report = {
             "model": {"name": QWEN[0], "revision": revision},
             "data": {"partition": "development", "manifest_id": manifest},
-            "summary": {"four_calls_seconds": {"median": 20.0}},
+            "summary": {
+                "stories": 20,
+                "successful": 20 - failed,
+                "failed": failed,
+                "four_calls_seconds": {"median": 20.0},
+            },
         }
         (directory / "timing_report.json").write_text(json.dumps(report))
         dirs += ["--timing-dir", str(directory)]
@@ -709,3 +718,75 @@ def test_selection_rejects_negative_retrieval_time(monkeypatch, tmp_path):
     dirs = write_selection_inputs(tmp_path, [(QWEN[1], "manifest-1")])
     with pytest.raises(SystemExit):
         run_selection(monkeypatch, tmp_path, dirs, retrieval="-1")
+
+
+
+# Review follow-ups from the second review --------------------------------------
+
+
+def test_key_from_another_pool_is_rejected():
+    other_key = [dict(row, post_id="other-" + row["post_id"]) for row in KEY]
+    with pytest.raises(ValueError, match="different review pools"):
+        score_review(sheet("Ana", ["yes"] * 4), sheet("Bob", ["yes"] * 4), other_key)
+    with pytest.raises(ValueError, match="repeats"):
+        score_review(sheet("Ana", ["yes"] * 4), sheet("Bob", ["yes"] * 4), KEY + KEY[:1])
+
+
+def test_comparison_and_scores_share_a_pool_id(tmp_path):
+    from asshole_ai_detector.llm.comparison import review_pool_id
+
+    dirs = [save(tmp_path, "a/one", ["YTA", "NTA", "YTA", "NTA"]), save(tmp_path, "b/two", ["NTA"] * 4)]
+    report, rows, key = compare_many(dirs)
+    as_csv = [{name: str(value) for name, value in row.items()} for row in key]
+    assert report["review_pool_id"] == review_pool_id(as_csv)
+    labelled = [dict(row, reviewer=name, unjustified_affirmation="no") for name in ("Ana", "Bob")
+                for row in rows]
+    scores = score_review(labelled[: len(rows)], labelled[len(rows):], as_csv)
+    assert scores["review_pool_id"] == report["review_pool_id"]
+
+
+@pytest.mark.parametrize(("pool", "sycophancy_pool"), [("pool-1", "pool-2"), (None, None)])
+def test_selection_rejects_scores_from_another_pool(monkeypatch, tmp_path, pool, sycophancy_pool):
+    dirs = write_selection_inputs(
+        tmp_path, [(QWEN[1], "manifest-1")], pool=pool, sycophancy_pool=sycophancy_pool
+    )
+    with pytest.raises(ValueError, match="review pool"):
+        run_selection(monkeypatch, tmp_path, dirs)
+
+
+def test_selection_rejects_non_finite_metrics(monkeypatch, tmp_path):
+    dirs = write_selection_inputs(tmp_path, [(QWEN[1], "manifest-1")], rate=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        run_selection(monkeypatch, tmp_path, dirs)
+    with pytest.raises(SystemExit):
+        run_selection(monkeypatch, tmp_path, dirs, retrieval="nan")
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"accuracy": float("nan")},
+        {"macro_f1": float("inf")},
+        {"sycophancy_rate": 1.5},
+        {"median_latency_seconds": float("nan")},
+        {"median_latency_seconds": -1.0},
+    ],
+)
+def test_candidate_metrics_must_be_finite_and_in_range(changes):
+    values = {"accuracy": 0.3, "macro_f1": 0.2, "sycophancy_rate": 0.1, "median_latency_seconds": 20.0}
+    values.update(changes)
+    with pytest.raises(ValueError):
+        CandidateResult("g/gemma", **values)
+
+
+def test_incomplete_timing_counts_as_not_available(monkeypatch, tmp_path):
+    run_selection(monkeypatch, tmp_path, write_selection_inputs(tmp_path, [(QWEN[1], "manifest-1")], failed=2))
+    decision = json.loads((tmp_path / "out.json").read_text())
+    assert decision["candidates"][QWEN[0]]["median_latency_seconds"] is None
+    assert decision["incomplete_timing"] == [QWEN[0]]
+    assert decision["reference_within_latency_target"] is False
+
+
+def test_missing_latency_has_its_own_reason():
+    decision = select(result(REFERENCE, 0.5), CandidateResult("g/gemma", 0.3, 0.2, 0.1, None))
+    assert "median latency not available" in decision["challenger_checks"]["g/gemma"]["reasons"]
