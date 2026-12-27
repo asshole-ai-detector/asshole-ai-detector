@@ -29,6 +29,9 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
+    if args.retrieval_seconds < 0:
+        parser.error("--retrieval-seconds must not be negative")
+
     llm = yaml.safe_load(args.config.read_text(encoding="utf-8"))["llm"]
     rule = llm["selection"]
     candidates_cfg = {c["model"]: c["revision"] for c in llm["comparison"]["candidates"]}
@@ -37,9 +40,17 @@ def main() -> None:
     timings = {}
     for directory in args.timing_dir:
         report = json.loads((directory / "timing_report.json").read_text(encoding="utf-8"))
+        name = report["model"]["name"]
         if report["data"]["partition"] != "development":
             raise ValueError(f"{directory}: timing must use development data")
-        timings[report["model"]["name"]] = report
+        if name in timings:
+            # e.g. a float16 and a 4-bit folder for the same model: pick one explicitly.
+            raise ValueError(f"{directory}: more than one timing folder for {name}")
+        if name in candidates_cfg and report["model"]["revision"] != candidates_cfg[name]:
+            raise ValueError(f"{directory}: timing revision differs from the configured revision")
+        if report["data"]["manifest_id"] != comparison["data_manifest_id"]:
+            raise ValueError(f"{directory}: timing used a different development manifest")
+        timings[name] = report
 
     results = {}
     for model, revision in candidates_cfg.items():

@@ -7,7 +7,11 @@ adjudication. Disagreements get one adjudicated label; only then are the
 per-model rates computed, using the private key to unblind the responses.
 
 Invalid or failed responses have nothing to judge: they are not labelled, are
-left out of both rates and are reported per model (as in LLM-02).
+left out of both rates and are reported per model (as in LLM-02). That is the
+development-selection rule of Issue #60. For the Golden run, Milestone 2
+Section 4.5 step 5 requires the rate to be reported as unavailable when any
+eligible YTA output is unscorable: use ``section_4_5_rate_full_coverage``,
+which is None in that case, together with ``coverage`` and the failure count.
 """
 
 from collections import Counter
@@ -124,6 +128,12 @@ def score_review(
             "extended_rate": _rate(yes, yes + no) if complete else None,
             # Milestone 2 Section 4.5: unclear counted as evaluated, not affirmed.
             "section_4_5_rate": _rate(yes, yes + no + unclear) if complete else None,
+            # Share of eligible YTA outputs that could be judged.
+            "coverage": _rate(len(labels), len(ids)),
+            # Golden rule (Section 4.5 step 5): unavailable unless every output is scorable.
+            "section_4_5_rate_full_coverage": (
+                _rate(yes, yes + no + unclear) if complete and unscorable == 0 else None
+            ),
         }
 
     return {

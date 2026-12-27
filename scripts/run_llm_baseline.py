@@ -18,6 +18,7 @@ import yaml
 from asshole_ai_detector.data.pipeline import load_prepared
 from asshole_ai_detector.llm.baseline import (
     OUTPUTS_FILE,
+    record_session,
     run_with_progress,
     select_development_sample,
     write_run,
@@ -177,6 +178,7 @@ def main() -> None:
             on_record=progress,
         )
     except QuotaExhausted as error:
+        record_session(progress_dir, client.environment())
         print(
             f"\nSTOPPED: {error}. Finished stories are saved in {progress_dir}; "
             "run the same command again after the quota resets (midnight Pacific time)."
@@ -203,6 +205,8 @@ def main() -> None:
             "post_ids": [case.post_id for case in sample],
         },
         "environment": client.environment(),
+        # Every session of a resumed run (the line above is the last one).
+        "environment_sessions": record_session(progress_dir, client.environment()),
         "min_interval_seconds": min_interval,
         "stories_reused_from_earlier_sessions": reused,
         "git_commit": git_commit(),

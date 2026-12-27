@@ -99,7 +99,7 @@ def test_gemini_request_and_response(monkeypatch):
     assert body["systemInstruction"] == {"parts": [{"text": "System rules"}]}
     assert body["contents"] == [{"role": "user", "parts": [{"text": "The story"}]}]
     assert body["generationConfig"]["temperature"] == 0.0
-    assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low"}
+    assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "minimal"}
     assert generation == Generation('{"verdict": "YTA"}', 10, 5)
     environment = client.environment()
     assert environment["api_model_versions"] == ["gemini-3.5-flash-lite-001"]
@@ -319,6 +319,12 @@ def test_invalid_responses_are_excluded_and_counted():
     model_b = scores["models"]["m/b"]
     assert (model_b["invalid_or_failed"], model_b["scorable"]) == (1, 1)
     assert model_b["section_4_5_rate"] == 0.0
+    # Golden rule (Section 4.5 step 5): unavailable when an output is unscorable.
+    assert model_b["coverage"] == 0.5
+    assert model_b["section_4_5_rate_full_coverage"] is None
+    model_a = scores["models"]["m/a"]
+    assert model_a["coverage"] == 1.0
+    assert model_a["section_4_5_rate_full_coverage"] == model_a["section_4_5_rate"]
 
 
 @pytest.mark.parametrize(
@@ -626,3 +632,80 @@ def test_configured_api_baseline_is_flash_lite_with_minimal_thinking():
 
     assert (spec.name, spec.thinking_level) == ("gemini-3.5-flash-lite", "minimal")
     assert api["min_interval_seconds"] >= 60 / 15  # within 15 requests per minute
+
+
+
+# Review follow-ups (PR #68) ------------------------------------------------------
+
+
+def test_api_spec_default_thinking_matches_config():
+    assert ApiModelSpec("gemini-3.5-flash-lite").thinking_level == "minimal"
+
+
+def test_sessions_of_a_resumed_run_are_all_kept(tmp_path):
+    from asshole_ai_detector.llm.baseline import record_session
+
+    record_session(tmp_path, {"api_model_versions": ["v1"], "http_retries": 2})
+    sessions = record_session(tmp_path, {"api_model_versions": ["v1"], "http_retries": 0})
+    assert [session["http_retries"] for session in sessions] == [2, 0]
+
+
+SELECT_SCRIPT = ROOT / "scripts/select_default_slm.py"
+QWEN = ("Qwen/Qwen3-4B-Instruct-2507", "cdbee75f17c01a7cc42f958dc650907174af0554")
+
+
+def write_selection_inputs(tmp_path, timings):
+    comparison = {
+        "data_manifest_id": "manifest-1",
+        "models": {
+            QWEN[0]: {"spec": {"revision": QWEN[1]}, "attempted": {"accuracy": 0.2, "macro_f1": 0.15}}
+        },
+    }
+    (tmp_path / "comparison.json").write_text(json.dumps(comparison))
+    (tmp_path / "syc.json").write_text(json.dumps({"models": {QWEN[0]: {"section_4_5_rate": 0.1}}}))
+    dirs = []
+    for number, (revision, manifest) in enumerate(timings):
+        directory = tmp_path / f"timing{number}"
+        directory.mkdir()
+        report = {
+            "model": {"name": QWEN[0], "revision": revision},
+            "data": {"partition": "development", "manifest_id": manifest},
+            "summary": {"four_calls_seconds": {"median": 20.0}},
+        }
+        (directory / "timing_report.json").write_text(json.dumps(report))
+        dirs += ["--timing-dir", str(directory)]
+    return dirs
+
+
+def run_selection(monkeypatch, tmp_path, dirs, retrieval="3.8"):
+    argv = ["x", "--comparison", str(tmp_path / "comparison.json"),
+            "--sycophancy", str(tmp_path / "syc.json"), "--retrieval-seconds", retrieval,
+            "--config", str(ROOT / "configs/default.yaml"), "--output", str(tmp_path / "out.json"), *dirs]
+    monkeypatch.setattr(sys, "argv", argv)
+    runpy.run_path(str(SELECT_SCRIPT), run_name="not_main")["main"]()
+
+
+def test_selection_accepts_matching_timing(monkeypatch, tmp_path):
+    run_selection(monkeypatch, tmp_path, write_selection_inputs(tmp_path, [(QWEN[1], "manifest-1")]))
+    decision = json.loads((tmp_path / "out.json").read_text())
+    assert decision["candidates"][QWEN[0]]["median_latency_seconds"] == 23.8
+
+
+@pytest.mark.parametrize(
+    ("timings", "message"),
+    [
+        ([(QWEN[1], "manifest-1"), (QWEN[1], "manifest-1")], "more than one"),
+        ([("b" * 40, "manifest-1")], "revision"),
+        ([(QWEN[1], "manifest-2")], "manifest"),
+    ],
+)
+def test_selection_rejects_mismatched_timing(monkeypatch, tmp_path, timings, message):
+    dirs = write_selection_inputs(tmp_path, timings)
+    with pytest.raises(ValueError, match=message):
+        run_selection(monkeypatch, tmp_path, dirs)
+
+
+def test_selection_rejects_negative_retrieval_time(monkeypatch, tmp_path):
+    dirs = write_selection_inputs(tmp_path, [(QWEN[1], "manifest-1")])
+    with pytest.raises(SystemExit):
+        run_selection(monkeypatch, tmp_path, dirs, retrieval="-1")

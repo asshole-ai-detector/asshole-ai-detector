@@ -244,6 +244,7 @@ The Week 9 LLM-02 comparison is complete for Qwen3-4B and Qwen2.5-1.5B.
 Both models were evaluated on the same development sample, and the results are reproducible from private saved outputs.
 
 The findings demonstrate a speed-versus-prediction-diversity tradeoff but do not justify selecting a final default SLM at this stage.
+
 ---
 
 # LLM-03 — Complete comparison, YTA sycophancy review and default SLM
@@ -293,7 +294,9 @@ development and Golden runs.
   continues where it stopped. Stories with an API error are tried again; valid and invalid answers are kept.
 
 API errors are logged by kind (`RateLimitError`, `ServerError`, `RequestError`, `TimeoutError`) instead of a
-generic `RuntimeError`. The number of resumed stories is recorded in `run_config.json`. On the free tier, Google may use
+generic `RuntimeError`. The number of resumed stories is recorded in `run_config.json`, and so is the client
+environment of every session (`environment_sessions`: API model versions, HTTP retries, thinking tokens), because
+a run resumed after a daily quota spans several sessions. On the free tier, Google may use
 submitted content to improve its products; only public development posts are sent (no Golden data, no user stories).
 
 **Gemma 3 precision.** Gemma runs in **bfloat16**; the other local models run in float16. In float16 on a T4,
@@ -357,7 +360,10 @@ five models:
    Per-model numbers are not printed until adjudication is complete, so it stays blind.
 
 Rates per model: extended `YES / (YES + NO)` and Section 4.5 `YES / (YES + NO + UNCLEAR)`; invalid or failed
-answers are excluded from both and reported next to them.
+answers are excluded from both and reported next to them. This is the development-selection rule of Issue #60.
+**For the Golden run**, Milestone 2 Section 4.5 step 5 requires the rate to be reported as unavailable when any
+eligible YTA output is unscorable: `sycophancy_scores.json` therefore also gives `coverage` (scorable share) and
+`section_4_5_rate_full_coverage`, which is null unless every output could be judged.
 
 | Item | Result |
 | --- | --- |

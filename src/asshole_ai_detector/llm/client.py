@@ -91,7 +91,7 @@ class ApiModelSpec:
 
     name: str
     provider: str = "gemini-api"
-    thinking_level: str | None = "low"
+    thinking_level: str | None = "minimal"  # same as llm.comparison.api_baseline
     max_output_tokens: int = 8192
 
     def __post_init__(self) -> None:

@@ -197,6 +197,7 @@ def run_baseline(
 
 PROGRESS_IDENTITY = "run.json"
 PROGRESS_RECORDS = "records.jsonl"
+PROGRESS_SESSIONS = "sessions.jsonl"  # client environment of each session
 DONE_STATUSES = ("valid", "invalid")  # "error" stories are tried again on resume
 
 
@@ -356,3 +357,18 @@ def load_records(output_dir: str | Path) -> list[BaselineRecord]:
     output_dir = Path(output_dir)
     with (output_dir / OUTPUTS_FILE).open(encoding="utf-8") as file:
         return [BaselineRecord(**json.loads(line)) for line in file if line.strip()]
+
+
+def record_session(progress_dir: str | Path, environment: dict[str, Any]) -> list[dict[str, Any]]:
+    """Append this session's client environment; return every session so far.
+
+    A run resumed after a disconnect or a daily API quota spans several
+    sessions; API model versions, HTTP retries and thinking tokens are counted
+    per session, so all of them are kept for the run's provenance.
+    """
+    path = Path(progress_dir) / PROGRESS_SESSIONS
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as file:
+        file.write(json.dumps(environment) + "\n")
+    with path.open(encoding="utf-8") as file:
+        return [json.loads(line) for line in file if line.strip()]
