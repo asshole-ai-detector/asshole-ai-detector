@@ -445,13 +445,25 @@ design: the two full-story rewrites (neutralize and role swap) are the obvious f
 - a missing measurement never counts as a pass. If Qwen3-4B itself is over the latency target, the report says so
   and the mitigation ladder applies.
 
-The script only combines compatible artifacts: the sycophancy scores must carry the comparison's `review_pool_id`
-(a fingerprint of every response ID, story and model in the blinded pool, recomputed from the key when scoring),
-each timing folder must match the configured model revision and the comparison's development manifest, with one
-folder per model, and every metric must be finite and in range. A timing run with any failed story gives no latency
-(`incomplete_timing`), because failed stories are left out of its median. Scoring also refuses a key whose stories
-do not match the annotation sheets. Comparisons made before the pool ID existed need `compare_llm_models.py` and
-`score_yta_review.py` rerun (both deterministic, no model calls) before `select_default_slm.py`.
+The scripts only combine compatible artifacts:
+
+- **Review pool.** The private key stores, for every response ID, a SHA-256 of the answer the sheet shows (story,
+  status, verdict, explanation, limitations; whitespace collapsed, so a Google Sheets round trip still matches).
+  Scoring recomputes it from each annotated sheet, so a key from another pool, including one regenerated from the
+  same runs in a different order, is rejected instead of swapping models. Duplicate response IDs in the sheets,
+  the key or the adjudication file are rejected. `comparison.json` and `sycophancy_scores.json` carry the same
+  `review_pool_id`, and the selection refuses scores from another pool.
+- **Timing.** Every timing report must use the current rough-pipeline prompts (`prompt_sha256`), the configured
+  generation settings and token limits, the same warm-up, the same 20 development stories and evidence stories,
+  and the comparison's development manifest; one report per model, at the configured revision, with consistent
+  counts. Raw latencies must be finite and non-negative before retrieval time is added. A run with any failed story
+  gives no latency (`incomplete_timing`), because failed stories are left out of its median.
+- **Metrics** must be finite and in range (rates in [0, 1], latency >= 0).
+
+Artifacts made before these checks (keys without `response_sha256`, comparisons without `review_pool_id`) need
+`compare_llm_models.py` and `score_yta_review.py` rerun (both deterministic, no model calls) before
+`select_default_slm.py`; with the run folders in the same order, the regenerated key gives every response the
+same ID, so existing annotations stay valid.
 
 **Decision: keep `Qwen/Qwen3-4B-Instruct-2507` as the default SLM** (`keep_reference`; `llm.initial_default_model`
 is unchanged). No challenger qualifies:

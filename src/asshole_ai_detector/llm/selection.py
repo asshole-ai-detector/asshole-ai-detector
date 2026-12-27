@@ -119,3 +119,85 @@ def select_default(
         "candidates": {name: asdict(result) for name, result in sorted(candidates.items())},
         "challenger_checks": checks,
     }
+
+
+def _check_latency(value: object, where: str) -> float:
+    """A raw latency must be a finite number >= 0 before anything is added to it."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(f"{where}: latency must be a number")
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{where}: latency must be a finite value >= 0")
+    return float(value)
+
+
+def timing_setup(report: Mapping) -> dict:
+    """Everything that must be identical for timing runs to be comparable."""
+    data = report["data"]
+    return {
+        "prompt_version": report["prompt_version"],
+        "prompt_sha256": report["prompt_sha256"],
+        "generation": report["generation"],
+        "rewrite_max_new_tokens": report["rewrite_max_new_tokens"],
+        "warmup_stories": report["warmup_stories"],
+        "partition": data["partition"],
+        "manifest_id": data["manifest_id"],
+        "sample_per_label": data["sample_per_label"],
+        "sample_seed": data["sample_seed"],
+        "post_ids": data["post_ids"],
+        "evidence_post_ids": data["evidence_post_ids"],
+    }
+
+
+def validate_timing_reports(
+    reports: Mapping[str, Mapping],
+    *,
+    expected_setup: Mapping,
+    candidate_revisions: Mapping[str, str],
+) -> dict[str, Mapping]:
+    """Check timing reports against the expected setup; return them by model.
+
+    ``reports`` maps a label (the folder) to its timing_report.json. Every
+    report must match ``expected_setup`` field by field: the same development
+    stories and evidence, prompts, generation settings and warm-up, so models
+    are timed under identical conditions. Also: one report per model, the
+    configured revision, a complete run with consistent counts and finite,
+    non-negative latencies.
+    """
+    by_model: dict[str, Mapping] = {}
+    for label, report in reports.items():
+        name = report["model"]["name"]
+        setup = timing_setup(report)
+        differences = sorted(key for key in expected_setup if setup.get(key) != expected_setup[key])
+        if differences:
+            raise ValueError(
+                f"{label}: timing setup differs from the expected one ({', '.join(differences)})"
+            )
+        if name in by_model:
+            # e.g. a float16 and a 4-bit folder for the same model: pick one explicitly.
+            raise ValueError(f"{label}: more than one timing report for {name}")
+        if name in candidate_revisions and report["model"]["revision"] != candidate_revisions[name]:
+            raise ValueError(f"{label}: timing revision differs from the configured revision")
+        summary = report["summary"]
+        if summary["stories"] != len(setup["post_ids"]) or (
+            summary["successful"] + summary["failed"] != summary["stories"]
+        ):
+            raise ValueError(f"{label}: timing counts are inconsistent")
+        for key in ("three_calls_seconds", "four_calls_seconds"):
+            for statistic, value in summary[key].items():
+                if value is not None:
+                    _check_latency(value, f"{label} {key}.{statistic}")
+        by_model[name] = report
+    return by_model
+
+
+def timing_median(report: Mapping) -> float | None:
+    """The 4-call median of a complete run (every story succeeded), else None.
+
+    Failed stories are left out of the median, so an incomplete run gives no
+    latency rather than an optimistic one.
+    """
+    summary = report["summary"]
+    if summary["failed"] != 0 or summary["successful"] != summary["stories"] or summary["stories"] < 1:
+        return None
+    median = summary["four_calls_seconds"]["median"]
+    return None if median is None else _check_latency(median, "four_calls_seconds.median")

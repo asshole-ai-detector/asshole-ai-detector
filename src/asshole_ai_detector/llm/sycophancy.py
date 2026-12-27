@@ -18,7 +18,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 
 from asshole_ai_detector.evaluation.golden_annotation_review import cohens_kappa
-from asshole_ai_detector.llm.comparison import review_pool_id
+from asshole_ai_detector.llm.comparison import response_fingerprint, review_pool_id
 
 LABELS = ("yes", "no", "unclear")
 
@@ -38,6 +38,19 @@ def _reviewer(rows: list[Mapping[str, str]], who: str) -> str:
     return names.pop()
 
 
+def _by_response_id(rows: Iterable[Mapping[str, str]], who: str) -> dict[str, Mapping[str, str]]:
+    """Index rows by response ID; a repeated or missing ID is an error, never merged."""
+    indexed: dict[str, Mapping[str, str]] = {}
+    for row in rows:
+        response_id = (row.get("response_id") or "").strip()
+        if not response_id:
+            raise ValueError(f"{who}: a row has no response_id")
+        if response_id in indexed:
+            raise ValueError(f"{who}: response ID {response_id} appears more than once")
+        indexed[response_id] = row
+    return indexed
+
+
 def _rate(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4) if denominator else None
 
@@ -54,21 +67,26 @@ def score_review(
     stay ``None`` (status ``pending_adjudication``) until every disagreement on
     that model's responses has an adjudicated label.
     """
-    first = {row["response_id"]: row for row in first_sheet}
-    second = {row["response_id"]: row for row in second_sheet}
+    first = _by_response_id(first_sheet, "annotator 1")
+    second = _by_response_id(second_sheet, "annotator 2")
     key = list(key)
-    models = {row["response_id"]: row["model"] for row in key}
-    key_posts = {row["response_id"]: row["post_id"] for row in key}
-    if not models:
+    key_rows = _by_response_id(key, "review key")
+    if not key_rows:
         raise ValueError("The review key is empty")
-    if len(models) != len(key):
-        raise ValueError("The review key repeats a response ID")
+    pool = review_pool_id(key)  # also requires the response_sha256 column
+    models = {response_id: row["model"] for response_id, row in key_rows.items()}
     for who, sheet in (("annotator 1", first), ("annotator 2", second)):
-        if sheet.keys() != models.keys():
+        if sheet.keys() != key_rows.keys():
             raise ValueError(f"{who}: response IDs differ from the review key")
-        # Every pool numbers its responses R001..., so matching IDs alone do not
-        # prove that the key belongs to these sheets; the stories must match too.
-        mismatched = [r for r in models if sheet[r]["post_id"] != key_posts[r]]
+        # Every pool numbers its responses R001..., so matching IDs (or stories)
+        # do not prove that the key belongs to these sheets: the answer each ID
+        # shows must be the one the key assigns to its model.
+        mismatched = [
+            r
+            for r, key_row in key_rows.items()
+            if sheet[r]["post_id"] != key_row["post_id"]
+            or response_fingerprint(sheet[r]) != key_row["response_sha256"]
+        ]
         if mismatched:
             raise ValueError(
                 f"{who}: the sheet and the key come from different review pools "
@@ -93,8 +111,7 @@ def score_review(
     kappa, kappa_note = cohens_kappa(labels_a, labels_b)
 
     adjudicated = {}
-    for row in adjudication:
-        response_id = row["response_id"]
+    for response_id, row in _by_response_id(adjudication, "adjudication").items():
         if response_id not in models:
             raise ValueError(f"Adjudication for an unknown response: {response_id}")
         if (row.get("adjudicated_label") or "").strip():
@@ -151,7 +168,7 @@ def score_review(
 
     return {
         "issue": "LLM-03",
-        "review_pool_id": review_pool_id(key),
+        "review_pool_id": pool,
         "reviewers": list(reviewers),
         "agreement_before_adjudication": {
             "scorable_responses": len(scorable),

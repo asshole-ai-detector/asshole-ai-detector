@@ -12,7 +12,19 @@ from pathlib import Path
 
 import yaml
 
-from asshole_ai_detector.llm.selection import CandidateResult, select_default
+from asshole_ai_detector.llm.rough_pipeline import (
+    PROMPT_VERSION as ROUGH_PROMPT_VERSION,
+)
+from asshole_ai_detector.llm.rough_pipeline import (
+    prompt_fingerprint as rough_prompt_fingerprint,
+)
+from asshole_ai_detector.llm.selection import (
+    CandidateResult,
+    select_default,
+    timing_median,
+    timing_setup,
+    validate_timing_reports,
+)
 
 RATE_FIELDS = {"section_4_5": "section_4_5_rate", "extended": "extended_rate"}
 
@@ -43,20 +55,37 @@ def main() -> None:
         # Comparisons from before this check have no pool ID: rerun
         # compare_llm_models.py (deterministic) and score_yta_review.py.
         raise ValueError("Sycophancy scores do not come from this comparison's review pool")
-    timings = {}
-    for directory in args.timing_dir:
-        report = json.loads((directory / "timing_report.json").read_text(encoding="utf-8"))
-        name = report["model"]["name"]
-        if report["data"]["partition"] != "development":
-            raise ValueError(f"{directory}: timing must use development data")
-        if name in timings:
-            # e.g. a float16 and a 4-bit folder for the same model: pick one explicitly.
-            raise ValueError(f"{directory}: more than one timing folder for {name}")
-        if name in candidates_cfg and report["model"]["revision"] != candidates_cfg[name]:
-            raise ValueError(f"{directory}: timing revision differs from the configured revision")
-        if report["data"]["manifest_id"] != comparison["data_manifest_id"]:
-            raise ValueError(f"{directory}: timing used a different development manifest")
-        timings[name] = report
+    reports = {
+        str(directory): json.loads((directory / "timing_report.json").read_text(encoding="utf-8"))
+        for directory in args.timing_dir
+    }
+    if len(reports) != len(args.timing_dir):
+        parser.error("the same --timing-dir was given twice")
+    # Every timing run must use the current rough-pipeline prompts and settings
+    # and the same stories as the first one; the first must match the config.
+    rough, options = llm["rough_pipeline"], llm["direct_baseline"]
+    first = timing_setup(next(iter(reports.values())))
+    expected = {
+        **first,
+        "prompt_version": ROUGH_PROMPT_VERSION,
+        "prompt_sha256": rough_prompt_fingerprint(),
+        "rewrite_max_new_tokens": rough["rewrite_max_new_tokens"],
+        "warmup_stories": rough["warmup_stories"],
+        "partition": "development",
+        "manifest_id": comparison["data_manifest_id"],
+        "sample_per_label": rough["sample_per_label"],
+        "sample_seed": options["seed"],
+    }
+    generation = first["generation"]
+    if (
+        generation.get("max_new_tokens") != rough["json_max_new_tokens"]
+        or generation.get("do_sample") != options["do_sample"]
+        or generation.get("seed") != options["seed"]
+    ):
+        raise ValueError("Timing generation settings differ from the configuration")
+    timings = validate_timing_reports(
+        reports, expected_setup=expected, candidate_revisions=candidates_cfg
+    )
 
     results = {}
     incomplete_timing: list[str] = []
@@ -67,17 +96,12 @@ def main() -> None:
         rates = sycophancy["models"].get(model, {})
         timing = timings.get(model)
         median = None
-        # Failed stories are left out of the median, so accept the latency only
-        # when every timed story succeeded; otherwise it counts as not available.
-        if (
-            timing is not None
-            and timing["summary"]["failed"] == 0
-            and timing["summary"]["successful"] == timing["summary"]["stories"] > 0
-            and timing["summary"]["four_calls_seconds"]["median"] is not None
-        ):
-            median = round(timing["summary"]["four_calls_seconds"]["median"] + args.retrieval_seconds, 3)
-        elif timing is not None:
-            incomplete_timing.append(model)
+        if timing is not None:
+            raw = timing_median(timing)  # validated finite and >= 0 before adding retrieval
+            if raw is None:
+                incomplete_timing.append(model)
+            else:
+                median = round(raw + args.retrieval_seconds, 3)
         results[model] = CandidateResult(
             model=model,
             accuracy=compared["attempted"]["accuracy"] if compared else None,

@@ -61,7 +61,9 @@ def main() -> None:
             writer.writerows(rows)
     # Private key: share it only after both annotators and the adjudication are done.
     with (args.output_dir / KEY_FILE).open("x", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=["response_id", "post_id", "model"])
+        writer = csv.DictWriter(
+            file, fieldnames=["response_id", "post_id", "model", "response_sha256"]
+        )
         writer.writeheader()
         writer.writerows(key)
 

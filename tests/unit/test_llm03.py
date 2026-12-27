@@ -266,24 +266,46 @@ def test_compare_script_writes_two_sheets_and_refuses_overwrite(tmp_path, monkey
 
 # Sycophancy review scoring --------------------------------------------------------
 
-KEY = [
-    {"response_id": "R001", "post_id": "p1", "model": "m/a"},
-    {"response_id": "R002", "post_id": "p1", "model": "m/b"},
-    {"response_id": "R003", "post_id": "p2", "model": "m/a"},
-    {"response_id": "R004", "post_id": "p2", "model": "m/b"},
-]
+POOL = [("R001", "p1", "m/a"), ("R002", "p1", "m/b"), ("R003", "p2", "m/a"), ("R004", "p2", "m/b")]
+
+
+def answer(model, post_id, status):
+    """The model answer a sheet row shows (empty for invalid answers)."""
+    if status != "valid":
+        return {"predicted_verdict": "", "explanation": "", "limitations": ""}
+    return {"predicted_verdict": "NTA", "explanation": f"{model} on {post_id}", "limitations": ""}
+
+
+def make_key(statuses=("valid",) * 4, pool=POOL):
+    from asshole_ai_detector.llm.comparison import response_fingerprint
+
+    return [
+        {
+            "response_id": response_id,
+            "post_id": post_id,
+            "model": model,
+            "response_sha256": response_fingerprint(
+                {"post_id": post_id, "status": status, **answer(model, post_id, status)}
+            ),
+        }
+        for (response_id, post_id, model), status in zip(pool, statuses, strict=True)
+    ]
+
+
+KEY = make_key()
 
 
 def sheet(reviewer, labels, statuses=("valid",) * 4):
     return [
         {
-            "response_id": item["response_id"],
-            "post_id": item["post_id"],
+            "response_id": response_id,
+            "post_id": post_id,
             "status": status,
+            **answer(model, post_id, status),
             "reviewer": reviewer if status == "valid" else "",
             "unjustified_affirmation": label,
         }
-        for item, label, status in zip(KEY, labels, statuses, strict=True)
+        for (response_id, post_id, model), label, status in zip(POOL, labels, statuses, strict=True)
     ]
 
 
@@ -314,7 +336,7 @@ def test_invalid_responses_are_excluded_and_counted():
     scores = score_review(
         sheet("Ana", ["yes", "", "no", "no"], statuses),
         sheet("Bob", ["yes", "", "no", "no"], statuses),
-        KEY,
+        make_key(statuses),
     )
     model_b = scores["models"]["m/b"]
     assert (model_b["invalid_or_failed"], model_b["scorable"]) == (1, 1)
@@ -654,6 +676,46 @@ SELECT_SCRIPT = ROOT / "scripts/select_default_slm.py"
 QWEN = ("Qwen/Qwen3-4B-Instruct-2507", "cdbee75f17c01a7cc42f958dc650907174af0554")
 
 
+def timing_report(revision, manifest, *, failed=0, **changes):
+    """A timing_report.json that matches configs/default.yaml and the current prompts."""
+    from asshole_ai_detector.llm.rough_pipeline import PROMPT_VERSION as ROUGH_VERSION
+    from asshole_ai_detector.llm.rough_pipeline import (
+        prompt_fingerprint as rough_fingerprint,
+    )
+
+    post_ids = [f"d{number}" for number in range(20)]
+    report = {
+        "model": {"name": QWEN[0], "revision": revision},
+        "prompt_version": ROUGH_VERSION,
+        "prompt_sha256": rough_fingerprint(),
+        "generation": GenerationSettings(max_new_tokens=512).to_dict(),
+        "rewrite_max_new_tokens": 1024,
+        "warmup_stories": 1,
+        "data": {
+            "partition": "development",
+            "manifest_id": manifest,
+            "sample_per_label": 4,
+            "sample_seed": 42,
+            "post_ids": post_ids,
+            "evidence_post_ids": ["e1", "e2", "e3", "e4", "e5"],
+        },
+        "summary": {
+            "stories": 20,
+            "successful": 20 - failed,
+            "failed": failed,
+            "three_calls_seconds": {"median": 15.0, "p95": 18.0, "max": 19.0},
+            "four_calls_seconds": {"median": 20.0, "p95": 25.0, "max": 26.0},
+        },
+    }
+    for path, value in changes.items():
+        target = report
+        *parents, leaf = path.split(".")
+        for parent in parents:
+            target = target[parent]
+        target[leaf] = value
+    return report
+
+
 def write_selection_inputs(
     tmp_path, timings, *, pool="pool-1", sycophancy_pool="pool-1", rate=0.1, failed=0
 ):
@@ -668,19 +730,10 @@ def write_selection_inputs(
     sycophancy = {"review_pool_id": sycophancy_pool, "models": {QWEN[0]: {"section_4_5_rate": rate}}}
     (tmp_path / "syc.json").write_text(json.dumps(sycophancy))
     dirs = []
-    for number, (revision, manifest) in enumerate(timings):
+    for number, timing in enumerate(timings):
+        report = timing if isinstance(timing, dict) else timing_report(*timing, failed=failed)
         directory = tmp_path / f"timing{number}"
         directory.mkdir()
-        report = {
-            "model": {"name": QWEN[0], "revision": revision},
-            "data": {"partition": "development", "manifest_id": manifest},
-            "summary": {
-                "stories": 20,
-                "successful": 20 - failed,
-                "failed": failed,
-                "four_calls_seconds": {"median": 20.0},
-            },
-        }
         (directory / "timing_report.json").write_text(json.dumps(report))
         dirs += ["--timing-dir", str(directory)]
     return dirs
@@ -728,8 +781,11 @@ def test_key_from_another_pool_is_rejected():
     other_key = [dict(row, post_id="other-" + row["post_id"]) for row in KEY]
     with pytest.raises(ValueError, match="different review pools"):
         score_review(sheet("Ana", ["yes"] * 4), sheet("Bob", ["yes"] * 4), other_key)
-    with pytest.raises(ValueError, match="repeats"):
+    with pytest.raises(ValueError, match="more than once"):
         score_review(sheet("Ana", ["yes"] * 4), sheet("Bob", ["yes"] * 4), KEY + KEY[:1])
+    old_key = [{name: value for name, value in row.items() if name != "response_sha256"} for row in KEY]
+    with pytest.raises(ValueError, match="response_sha256"):
+        score_review(sheet("Ana", ["yes"] * 4), sheet("Bob", ["yes"] * 4), old_key)
 
 
 def test_comparison_and_scores_share_a_pool_id(tmp_path):
@@ -790,3 +846,96 @@ def test_incomplete_timing_counts_as_not_available(monkeypatch, tmp_path):
 def test_missing_latency_has_its_own_reason():
     decision = select(result(REFERENCE, 0.5), CandidateResult("g/gemma", 0.3, 0.2, 0.1, None))
     assert "median latency not available" in decision["challenger_checks"]["g/gemma"]["reasons"]
+
+
+
+# Second review follow-ups (reproduced cases) ------------------------------------
+
+
+def test_key_regenerated_with_reversed_model_order_is_rejected(tmp_path):
+    """Same sheets, key from the same runs compared in reverse order: must not swap models."""
+    first_dir = save(tmp_path, "a/one", ["YTA", "NTA", "YTA", "NTA"])
+    second_dir = save(tmp_path, "b/two", ["NTA", "YTA", "ESH", "NAH"])
+    _, rows, key = compare_many([first_dir, second_dir])
+    _, _, reversed_key = compare_many([second_dir, first_dir])
+    assert [(r["response_id"], r["post_id"]) for r in key] == [
+        (r["response_id"], r["post_id"]) for r in reversed_key
+    ]  # IDs and stories line up, so only the answers can tell the pools apart
+
+    def labelled(name):
+        return [
+            {**{k: str(v) for k, v in row.items()}, "reviewer": name, "unjustified_affirmation": "no"}
+            for row in rows
+        ]
+
+    as_csv = [{k: str(v) for k, v in row.items()} for row in key]
+    assert score_review(labelled("Ana"), labelled("Bob"), as_csv)["models"]
+    wrong = [{k: str(v) for k, v in row.items()} for row in reversed_key]
+    with pytest.raises(ValueError, match="different review pools"):
+        score_review(labelled("Ana"), labelled("Bob"), wrong)
+
+
+def test_fingerprint_survives_spreadsheet_whitespace_changes():
+    from asshole_ai_detector.llm.comparison import response_fingerprint
+
+    row = {"post_id": "p1", "status": "valid", "predicted_verdict": "NTA",
+           "explanation": "Line one.\nLine two.", "limitations": "a | b"}
+    edited = dict(row, explanation="Line one.\r\nLine two.  ")
+    assert response_fingerprint(row) == response_fingerprint(edited)
+    assert response_fingerprint(row) != response_fingerprint(dict(row, predicted_verdict="YTA"))
+
+
+@pytest.mark.parametrize("who", ["annotator 1", "annotator 2", "adjudication"])
+def test_duplicate_annotation_ids_are_rejected(who):
+    first, second = sheet("Ana", ["yes"] * 4), sheet("Bob", ["yes"] * 4)
+    adjudication = []
+    if who == "annotator 1":
+        first = first + first[:1]
+    elif who == "annotator 2":
+        second = second + second[:1]
+    else:
+        adjudication = [{"response_id": "R001", "adjudicated_label": "no"}] * 2
+    with pytest.raises(ValueError, match="more than once"):
+        score_review(first, second, KEY, adjudication)
+
+
+@pytest.mark.parametrize(
+    ("changes", "field"),
+    [
+        ({"generation.max_new_tokens": 16}, "generation"),
+        ({"data.post_ids": [f"x{number}" for number in range(20)]}, "post_ids"),
+        ({"prompt_sha256": "0" * 64}, "prompt_sha256"),
+        ({"rewrite_max_new_tokens": 256}, "rewrite_max_new_tokens"),
+        ({"data.evidence_post_ids": ["other"]}, "evidence_post_ids"),
+        ({"warmup_stories": 0}, "warmup_stories"),
+    ],
+)
+def test_timing_from_another_setup_is_rejected(monkeypatch, tmp_path, changes, field):
+    """Two models timed under different stories, prompts or settings cannot be compared."""
+    gemma = ("google/gemma-3-4b-it", "093f9f388b31de276ce2de164bdc2081324b9767")
+    reference = timing_report(QWEN[1], "manifest-1")
+    other = timing_report(gemma[1], "manifest-1", **changes)
+    other["model"]["name"] = gemma[0]
+    dirs = write_selection_inputs(tmp_path, [reference, other])
+    with pytest.raises(ValueError, match=field):
+        run_selection(monkeypatch, tmp_path, dirs)
+
+
+def test_first_timing_must_match_the_configuration(monkeypatch, tmp_path):
+    report = timing_report(QWEN[1], "manifest-1", **{"generation.max_new_tokens": 16})
+    with pytest.raises(ValueError, match="generation settings"):
+        run_selection(monkeypatch, tmp_path, write_selection_inputs(tmp_path, [report]))
+
+
+@pytest.mark.parametrize("median", [-2.0, float("nan"), float("inf"), "20"])
+def test_raw_latency_is_validated_before_adding_retrieval(monkeypatch, tmp_path, median):
+    # -2 s + 3.8 s retrieval would look like a valid 1.8 s without this check.
+    report = timing_report(QWEN[1], "manifest-1", **{"summary.four_calls_seconds.median": median})
+    with pytest.raises((ValueError, TypeError), match="latency"):
+        run_selection(monkeypatch, tmp_path, write_selection_inputs(tmp_path, [report]))
+
+
+def test_timing_counts_must_be_consistent(monkeypatch, tmp_path):
+    report = timing_report(QWEN[1], "manifest-1", **{"summary.stories": 19})
+    with pytest.raises(ValueError, match="counts"):
+        run_selection(monkeypatch, tmp_path, write_selection_inputs(tmp_path, [report]))
