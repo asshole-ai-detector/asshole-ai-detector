@@ -77,12 +77,17 @@ rag:
   embedded_post_token_limit: 1024
   embedded_post_head_tokens: 700
   embedded_post_tail_tokens: 324
-  dense_top_k: 30
-  rerank_top_k: 15
+  # Selected by RAG-06 Stage 1 development evaluation (dense20_rerank10_ev5).
+  dense_top_k: 20
+  rerank_top_k: 10
   evidence_cases: 5
   comments_per_case: 3
   comment_word_limit: 60
+  # Stage 1 lenient sweep recommends 0.45 (strict: 0.90); keep 0.5 until validated
+  # end-to-end with evaluate_retry_workflow() on neutralized development stories.
   rerank_retry_threshold: 0.5
+  # Stage 1 dev sweep recommends 0.90 (ROC-AUC 0.6075, Youden's J 0.250);
+  # keep null until frozen alongside t_info, m_low, and m_high.
   disagreement_threshold: null
 
 classifier:

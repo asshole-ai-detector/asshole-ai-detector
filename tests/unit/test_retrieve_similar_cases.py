@@ -562,8 +562,8 @@ def test_schema_validation_rejects_bad_inputs_and_extra_fields():
 
 def test_retrieval_config_from_yaml_and_service_wrapper():
     cfg = RetrievalConfig.from_yaml()
-    assert cfg.dense_top_k == 30
-    assert cfg.rerank_top_k == 15
+    assert cfg.dense_top_k == 20
+    assert cfg.rerank_top_k == 10
     assert cfg.evidence_cases == 5
     assert cfg.comments_per_case == 3
     assert cfg.comment_word_limit == 60
