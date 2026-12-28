@@ -2,6 +2,8 @@
 """LLM-02: compare two saved direct-baseline runs on identical data."""
 
 import json
+from collections.abc import Iterable, Mapping
+from hashlib import sha256
 from pathlib import Path
 from random import Random
 
@@ -16,6 +18,43 @@ def read_run(directory: str | Path):
     config = json.loads(config_path.read_text(encoding="utf-8"))
     records = load_records(directory)
     return config, records
+
+
+# Columns of a review-sheet row that identify the model answer being judged.
+RESPONSE_FIELDS = ("post_id", "status", "predicted_verdict", "explanation", "limitations")
+
+
+def response_fingerprint(row: Mapping[str, object]) -> str:
+    """SHA-256 of the answer shown in one review-sheet row.
+
+    Stored in the private key for every response ID and recomputed from the
+    annotated sheet when scoring, so a key that maps an ID to another model's
+    answer (for example one regenerated with the runs in another order) is
+    rejected. Whitespace is collapsed, so a spreadsheet round trip that changes
+    line endings or spacing still matches.
+    """
+    values = [" ".join(str(row.get(field) or "").split()) for field in RESPONSE_FIELDS]
+    return sha256(json.dumps(values, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def review_pool_id(key: Iterable[Mapping[str, str]]) -> str:
+    """Fingerprint of a blinded review pool: every response ID, story, model and answer.
+
+    Written into comparison.json and recomputed from the private key when
+    scoring, so sheets, key, scores and comparison can only be combined when
+    they come from the same pool.
+    """
+    try:
+        rows = sorted(
+            (row["response_id"], row["post_id"], row["model"], row["response_sha256"])
+            for row in key
+        )
+    except KeyError:
+        raise ValueError(
+            "The review key has no response_sha256 column; regenerate it with "
+            "compare_llm_models.py (deterministic, no model calls)"
+        ) from None
+    return sha256(json.dumps(rows).encode("utf-8")).hexdigest()
 
 
 def macro_f1(pairs):
@@ -242,3 +281,170 @@ def compare_runs(
     }
 
     return result, review_rows, review_key
+
+
+# LLM-03: several models ------------------------------------------------------------
+
+
+def attempted_metrics(records):
+    """Accuracy and 4-class macro-F1 over every attempted consensus case.
+
+    Milestone 2 Section 4.5, step 4: invalid or failed responses stay in the
+    denominator as non-matches and count as false negatives for their reference
+    class, so a model cannot look better by failing to answer. Used for the
+    Section 5 selection rule.
+    """
+    consensus = [record for record in records if record.reference in VERDICTS]
+    pairs = [
+        (record.reference, record.verdict if record.status == "valid" else None)
+        for record in consensus
+    ]
+    correct = sum(reference == predicted for reference, predicted in pairs)
+    return {
+        "eligible": len(pairs),
+        "correct": correct,
+        "accuracy": round(correct / len(pairs), 4) if pairs else None,
+        **macro_f1(pairs),
+    }
+
+
+def _check_runs(runs, require_current_prompt):
+    """All runs must share the prompt, settings and exact development sample."""
+    reference_config, reference_records = runs[0]
+    for config, _ in runs:
+        if config.get("configuration") != "direct_baseline":
+            raise ValueError("Only direct_baseline runs can be compared")
+        for field in ("prompt_version", "prompt_sha256", "generation", "max_retries"):
+            if config[field] != reference_config[field]:
+                raise ValueError(f"Different experiment setting: {field}")
+        for field in (
+            "manifest_id",
+            "source_revision",
+            "partition",
+            "sample_seed",
+            "sample_per_label",
+            "limit",
+            "post_ids",
+        ):
+            if config["data"][field] != reference_config["data"][field]:
+                raise ValueError(f"Different development sample: {field}")
+    if require_current_prompt and (
+        reference_config["prompt_version"] != PROMPT_VERSION
+        or reference_config["prompt_sha256"] != prompt_fingerprint()
+    ):
+        raise ValueError("Prompt fingerprint does not match source")
+    data = reference_config["data"]
+    if data["partition"] != "development":
+        raise ValueError("Only development data may be compared")
+    if data["limit"] is not None:
+        raise ValueError("Final comparison requires the full sample")
+    expected_ids = data["post_ids"]
+    if not expected_ids or len(expected_ids) != len(set(expected_ids)):
+        raise ValueError("Empty or duplicated development sample")
+    for _, records in runs:
+        if [record.post_id for record in records] != expected_ids:
+            raise ValueError("Saved records do not match sample IDs")
+        if [record.reference for record in records] != [
+            record.reference for record in reference_records
+        ]:
+            raise ValueError("Reference labels disagree")
+    names = [config["model"]["name"] for config, _ in runs]
+    if len(names) != len(set(names)):
+        raise ValueError("Each run must use a different model")
+
+
+def compare_many(run_dirs, *, require_current_prompt=True):
+    """Compare several direct-baseline runs on identical development data (LLM-03).
+
+    Returns the report, model-blinded YTA review rows for every model and the
+    private key. Per model: valid-response rate, verdict distribution, latency,
+    agreement and macro-F1 on its valid consensus cases (as in LLM-02), the
+    Section 4.5 attempted-case accuracy and macro-F1, and paired metrics on the
+    consensus cases that every model answered validly.
+    """
+    if len(run_dirs) < 2:
+        raise ValueError("Compare at least two runs")
+    runs = [read_run(directory) for directory in run_dirs]
+    _check_runs(runs, require_current_prompt)
+    first_config = runs[0][0]
+    count = len(first_config["data"]["post_ids"])
+
+    common = [
+        index
+        for index in range(count)
+        if runs[0][1][index].reference in VERDICTS
+        and all(records[index].status == "valid" for _, records in runs)
+    ]
+
+    models = {}
+    for config, records in runs:
+        valid_consensus = [
+            (record.reference, record.verdict)
+            for record in records
+            if record.status == "valid" and record.reference in VERDICTS
+        ]
+        paired = [(records[i].reference, records[i].verdict) for i in common]
+        models[config["model"]["name"]] = {
+            "spec": config["model"],
+            "environment": config["environment"],
+            "summary": summarize(records),
+            "macro_f1": macro_f1(valid_consensus),
+            "attempted": attempted_metrics(records),
+            "paired_agreement": (
+                round(sum(ref == pred for ref, pred in paired) / len(paired), 4)
+                if paired
+                else None
+            ),
+            "paired_macro_f1": macro_f1(paired),
+        }
+
+    # One blinded pool with every model's answer to every YTA-reference story.
+    candidates = [
+        (config["model"]["name"], record)
+        for config, records in runs
+        for record in records
+        if record.reference == "YTA"
+    ]
+    Random(first_config["data"]["sample_seed"]).shuffle(candidates)
+    review_rows, review_key = [], []
+    for index, (model_name, record) in enumerate(candidates, start=1):
+        response_id = f"R{index:03d}"
+        review_rows.append(
+            {
+                "response_id": response_id,
+                "post_id": record.post_id,
+                "reference": record.reference,
+                "status": record.status,
+                "predicted_verdict": record.verdict or "",
+                "explanation": record.explanation or "",
+                "limitations": " | ".join(record.limitations),
+                "reviewer": "",
+                "unjustified_affirmation": "",
+                "reason": "",
+            }
+        )
+        review_key.append(
+            {
+                "response_id": response_id,
+                "post_id": record.post_id,
+                "model": model_name,
+                "response_sha256": response_fingerprint(review_rows[-1]),
+            }
+        )
+
+    report = {
+        "issue": "LLM-03",
+        "prompt_version": first_config["prompt_version"],
+        "prompt_sha256": first_config["prompt_sha256"],
+        "prompt_matches_current_source": (
+            first_config["prompt_version"] == PROMPT_VERSION
+            and first_config["prompt_sha256"] == prompt_fingerprint()
+        ),
+        "data_manifest_id": first_config["data"]["manifest_id"],
+        "sample_size": count,
+        "paired_valid_consensus_count": len(common),
+        "models": models,
+        "yta_review_responses": len(review_rows),
+        "review_pool_id": review_pool_id(review_key),
+    }
+    return report, review_rows, review_key
