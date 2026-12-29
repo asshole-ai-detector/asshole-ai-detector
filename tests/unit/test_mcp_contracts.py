@@ -236,7 +236,10 @@ async def test_service_failures_are_safe(failure):
     # Bind the test handler to a production contract to exercise the real adapter.
     services = ServiceRegistry()
     services.bind(PRODUCTION_BY_NAME["neutralize_narrative"], broken)
-    async with Client(create_server(services=services)) as client:
+    # A Week 11 contract is used only to exercise the adapter; production refuses it.
+    async with Client(
+        create_server(services=services, allow_unimplemented_tools=True)
+    ) as client:
         result = await client.call_tool(
             "neutralize_narrative", VALID["neutralize_narrative"]
         )

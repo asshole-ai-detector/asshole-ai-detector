@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import sys
 import time
 import uuid
@@ -29,22 +30,63 @@ from pydantic import ValidationError
 
 from .backends import (
     BlockingBackend,
+    configured_retrieval_parameters,
     current_request_id,
     local_classifier_loader,
     local_retrieval_loader,
     remote_loader,
+    retrieval_preparer,
 )
-from .contracts import LIVE_TOOLS, PRODUCTION_BY_NAME, PRODUCTION_TOOLS
+from .contracts import LIVE_TOOLS, PRODUCTION_BY_NAME, PRODUCTION_TOOLS, WEEK11_TOOLS
 from .demo import DEMO_TOOL, echo
 from .services import (
     UNAVAILABLE_MESSAGES,
     BackendError,
+    InvalidRequest,
     ServiceRegistry,
     ServiceTimeout,
     ServiceUnavailable,
 )
 
 logger = logging.getLogger(__name__)
+PACKAGE_LOGGER = "asshole_ai_detector"
+
+
+class PrivacyFilter(logging.Filter):
+    """Keep third-party log records free of request data.
+
+    The MCP SDK and other libraries may log message payloads (scenario text)
+    at DEBUG and some errors. Only this package's records, which hold
+    metadata by construction, keep their text; any other record shows its
+    logger and level only, without arguments or tracebacks.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name != PACKAGE_LOGGER and not record.name.startswith(
+            PACKAGE_LOGGER + "."
+        ):
+            record.msg = "details suppressed (may contain request data)"
+            record.args = None
+            record.exc_info = None
+            record.exc_text = None
+            record.stack_info = None
+        return True
+
+
+def configure_logging(level: str, stream=None) -> logging.Handler:
+    """Log to stderr (stdout carries the protocol); ``level`` applies to this package.
+
+    Third-party loggers stay at WARNING even when DEBUG is requested, and their
+    records pass through ``PrivacyFilter``.
+    """
+    handler = logging.StreamHandler(stream if stream is not None else sys.stderr)
+    handler.addFilter(PrivacyFilter())
+    handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(logging.WARNING)
+    logging.getLogger(PACKAGE_LOGGER).setLevel(level)
+    return handler
 
 
 def tool_error(
@@ -74,10 +116,23 @@ def _description(contract, available: bool) -> str:
 
 
 def create_server(
-    *, demo: bool = False, services: ServiceRegistry | None = None
+    *,
+    demo: bool = False,
+    services: ServiceRegistry | None = None,
+    allow_unimplemented_tools: bool = False,
 ) -> Server:
-    """Construct an isolated server without opening streams or loading services."""
+    """Construct an isolated server without opening streams or loading services.
+
+    The four Week 11 tools must stay unavailable: a registry that binds one is
+    refused. ``allow_unimplemented_tools`` exists only for protocol tests that
+    bind synthetic handlers to those contracts.
+    """
     registry = services.copy() if services is not None else ServiceRegistry()
+    bound_week11 = [name for name in WEEK11_TOOLS if registry.available(name)]
+    if bound_week11 and not allow_unimplemented_tools:
+        raise ValueError(
+            f"Week 11 tools cannot be bound yet: {', '.join(bound_week11)}"
+        )
     contracts = {tool.name: tool for tool in PRODUCTION_TOOLS}
     if demo:
         contracts[DEMO_TOOL.name] = DEMO_TOOL
@@ -137,6 +192,13 @@ def create_server(
                     content=[TextContent(type="text", text=json.dumps(data))],
                     structured_content=data,
                 )
+            except InvalidRequest:
+                status = "invalid_input"
+                return tool_error(
+                    status,
+                    "Arguments do not satisfy the tool input contract.",
+                    request_id,
+                )
             except ServiceUnavailable as error:
                 status = "service_unavailable"
                 return tool_error(
@@ -178,6 +240,16 @@ def create_server(
         on_list_tools=list_tools,
         on_call_tool=call_tool,
     )
+
+
+def _rag_config(path: str | None) -> dict:
+    import yaml
+
+    from asshole_ai_detector.rag.embeddings import DEFAULT_CONFIG_PATH
+
+    config_path = path if path is not None else DEFAULT_CONFIG_PATH
+    with open(config_path, encoding="utf-8") as file:
+        return yaml.safe_load(file)["rag"]
 
 
 def build_backends(args: argparse.Namespace) -> dict[str, BlockingBackend]:
@@ -230,8 +302,14 @@ def build_backends(args: argparse.Namespace) -> dict[str, BlockingBackend]:
     else:
         loader = None
     if loader is not None:
+        # Unset retrieval parameters take the configured values, for local and
+        # remote backends alike (never the schema defaults).
+        configured = configured_retrieval_parameters(_rag_config(args.config))
         backends["retrieve_similar_cases"] = BlockingBackend(
-            "retrieve_similar_cases", loader, timeout=args.tool_timeout
+            "retrieve_similar_cases",
+            loader,
+            timeout=args.tool_timeout,
+            prepare=retrieval_preparer(configured),
         )
     return backends
 
@@ -294,21 +372,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--log-level",
         default="WARNING",
         choices=("DEBUG", "INFO", "WARNING", "ERROR"),
-        help="INFO adds per-call request IDs and latency (never scenario text)",
+        help=(
+            "Level for this server's own logs; INFO adds per-call request IDs and latency. "
+            "Library logs stay at WARNING without request data."
+        ),
     )
     args = parser.parse_args(argv)
-    if args.tool_timeout <= 0:
-        parser.error("--tool-timeout must be positive")
+    if not math.isfinite(args.tool_timeout) or args.tool_timeout <= 0:
+        parser.error("--tool-timeout must be a positive number")
     return args
 
 
 def main() -> int:
     args = parse_args()
-    logging.basicConfig(level=args.log_level, stream=sys.stderr)
+    configure_logging(args.log_level)
     try:
         backends = build_backends(args)
         services = registry_for(backends)
-    except ValueError as error:
+    except (ValueError, OSError, KeyError) as error:
         # Configuration messages contain option names only, never secrets.
         print(f"MCP server configuration error: {error}", file=sys.stderr)
         return 2

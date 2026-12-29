@@ -8,6 +8,7 @@ timeouts and structured ``ToolCallError`` failures.
 import argparse
 import asyncio
 import json
+import os
 import sys
 from collections.abc import Mapping, Sequence
 from types import TracebackType
@@ -33,14 +34,25 @@ class SmokeTestError(RuntimeError):
     """The server did not meet the MCP-01 smoke-test expectations."""
 
 
+DEFAULT_FORWARDED_ENV = ("MCP_REMOTE_TOKEN",)
+
+
 def server_parameters(
-    *, demo: bool = False, server_args: Sequence[str] = ()
+    *,
+    demo: bool = False,
+    server_args: Sequence[str] = (),
+    forward_env: Sequence[str] = DEFAULT_FORWARDED_ENV,
 ) -> StdioServerParameters:
-    """Use the same installed interpreter; no shell, uv nesting or credentials.
+    """Use the same installed interpreter; no shell or uv nesting.
 
     ``server_args`` passes backend options, e.g.
-    ``["--classifier-checkpoint", "artifacts/classifier/.../best"]``.
+    ``["--classifier-checkpoint", "artifacts/classifier/.../best"]``. The SDK
+    starts the server with a minimal environment; the variables named in
+    ``forward_env`` (by default the remote token) are added when they are set,
+    so a server with a remote backend can authenticate. Use the same name as
+    the server's ``--remote-token-env``. Values are never logged.
     """
+    env = {name: os.environ[name] for name in forward_env if os.environ.get(name)}
     return StdioServerParameters(
         command=sys.executable,
         args=[
@@ -49,6 +61,7 @@ def server_parameters(
             *(["--demo"] if demo else []),
             *server_args,
         ],
+        env=env or None,
     )
 
 
@@ -57,7 +70,7 @@ class ToolCallError(RuntimeError):
 
     Server categories: invalid_input, service_unavailable, timeout,
     backend_error, internal_error. Client-side: client_timeout, protocol_error,
-    invalid_output.
+    connection_error, invalid_output.
     """
 
     def __init__(self, code: str, message: str, request_id: str | None = None) -> None:
@@ -91,7 +104,12 @@ class LiveToolsClient:
         )
 
     async def __aenter__(self) -> Self:
-        await self._client.__aenter__()
+        try:
+            await self._client.__aenter__()
+        except Exception:  # noqa: BLE001 -- e.g. the server exited on a configuration error
+            raise ToolCallError(
+                "connection_error", "Could not start or initialize the MCP server."
+            ) from None
         return self
 
     async def __aexit__(
@@ -124,7 +142,9 @@ class LiveToolsClient:
         if isinstance(request, str):
             request = {"neutralized_scenario": request}
         elif isinstance(request, RetrieveSimilarCasesInput):
-            request = request.model_dump()
+            # Only the fields the caller set: unset parameters must take the
+            # server's configured values, not the schema defaults.
+            request = request.model_dump(exclude_unset=True)
         validated = self._validated(RetrieveSimilarCasesInput, request)
         return await self._call(
             "retrieve_similar_cases", validated, RetrieveSimilarCasesOutput
@@ -145,7 +165,9 @@ class LiveToolsClient:
     ) -> M:
         try:
             result = await self._client.call_tool(
-                name, request.model_dump(mode="json"), read_timeout_seconds=self.timeout
+                name,
+                request.model_dump(mode="json", exclude_unset=True),
+                read_timeout_seconds=self.timeout,
             )
         except MCPError as error:
             if error.code == REQUEST_TIMEOUT:
@@ -153,16 +175,22 @@ class LiveToolsClient:
                     "client_timeout", "No response within the timeout."
                 ) from None
             raise ToolCallError("protocol_error", "The MCP request failed.") from None
+        except Exception:  # noqa: BLE001 -- e.g. the server process exited
+            raise ToolCallError(
+                "connection_error", "The MCP server connection failed."
+            ) from None
         if result.is_error:
             try:
                 payload = json.loads(result.content[0].text)
-                raise ToolCallError(
-                    payload["code"], payload["message"], payload.get("request_id")
-                )
-            except (IndexError, AttributeError, KeyError, ValueError):
+                code, message = str(payload["code"]), str(payload["message"])
+                request_id = payload.get("request_id")
+            except (IndexError, AttributeError, KeyError, TypeError, ValueError):
                 raise ToolCallError(
                     "protocol_error", "Unreadable tool error."
                 ) from None
+            raise ToolCallError(
+                code, message, None if request_id is None else str(request_id)
+            )
         try:
             return output_model.model_validate(result.structured_content)
         except ValidationError:

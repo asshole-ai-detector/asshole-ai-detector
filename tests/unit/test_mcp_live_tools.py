@@ -20,7 +20,6 @@ from mcp import Client
 from asshole_ai_detector.mcp import backends as backends_module
 from asshole_ai_detector.mcp.backends import (
     BlockingBackend,
-    default_retrieval_parameters_to_config,
     local_classifier_loader,
     remote_loader,
 )
@@ -288,23 +287,6 @@ def test_local_classifier_requires_a_calibrated_checkpoint(monkeypatch):
         == classifier_output()
     )
     assert seen == {"path": "ckpt/best", "device": "cpu", "require_calibrated": True}
-
-
-def test_default_retrieval_parameters_use_the_configured_values():
-    received = []
-    service = SimpleNamespace(
-        retrieve_similar_cases=lambda r: received.append(r) or retrieval_output()
-    )
-    call = default_retrieval_parameters_to_config(service)
-
-    call(tools.RetrieveSimilarCasesInput(neutralized_scenario="x"))
-    assert isinstance(received[-1], dict) and "parameters" not in received[-1]
-
-    custom = tools.RetrieveSimilarCasesInput(
-        neutralized_scenario="x", parameters={"dense_top_k": 50, "rerank_top_k": 15}
-    )
-    call(custom)
-    assert received[-1] is custom
 
 
 def test_remote_adapter_sends_authenticated_requests(monkeypatch):

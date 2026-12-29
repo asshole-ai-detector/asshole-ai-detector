@@ -148,14 +148,26 @@ uv run --no-sync python -m asshole_ai_detector.mcp.server \
 - `--prepared-dir`, `--index-root` (and `--semantic-audit` for the leakage-guarded index) are the same values used
   to build the index; `open_index` verifies the generation before any query. The log records the index build ID
   and whether it is evaluation-safe.
-- Default `parameters` in a `retrieve_similar_cases` call use the RAG values in `configs/default.yaml`
-  (`--config` selects another file); explicitly different parameters are kept.
+- Retrieval parameters the caller does not set take the RAG values in `configs/default.yaml` (`--config`
+  selects another file): `dense_top_k`, `rerank_top_k`, `evidence_cases` and `rerank_retry_threshold`
+  (20 / 10 / 5 / 0.5 after RAG-06). Only the fields the caller sets override them, so
+  `{"parameters": {"dense_top_k": 50}}` keeps the configured `rerank_top_k` and `evidence_top_k`. The merged
+  values must still satisfy `dense >= rerank >= evidence`, otherwise the call returns `invalid_input`. The same
+  resolution applies to local and remote backends; a remote service always receives the complete parameters.
+  Each partial override is also validated against the schema defaults first, so a value such as
+  `{"dense_top_k": 12}` alone is rejected even though it fits the configured `rerank_top_k`; send
+  `rerank_top_k` and `evidence_top_k` with it.
 - Either backend can be configured alone. `--device` selects `cuda`, `cpu` or `auto`.
 
 Models and the index load **in the background** after the server starts, so discovery answers at once. A call
 made while a backend is still loading waits within its timeout and then returns `service_unavailable` with the
 message that the backend is still loading. A backend that fails to load returns `service_unavailable` for every
-call (the reason is in the server log). Calls to one backend run one at a time.
+call (the reason is in the server log). Calls to one backend run one at a time; a call that is still waiting for
+the backend when its timeout passes returns `timeout` and is never started afterwards. A call that is already
+running cannot be interrupted inside the model: it finishes in the background and its result is discarded.
+
+On shutdown each backend is closed once: the server waits for a running call before closing the index, a backend
+still loading releases its resources as soon as loading finishes, and later calls return `service_unavailable`.
 
 ### Remote inference adapter (ARCH-02 Section 8)
 
@@ -170,8 +182,14 @@ The adapter sends `POST {base_url}/tools/{tool_name}` with the tool input as JSO
 $MCP_REMOTE_TOKEN` (`--remote-token-env` names another variable) and `X-Request-ID`. The response must be the
 tool's output contract as JSON; it is validated before it is returned. HTTPS is required (plain HTTP only for
 `localhost`). HTTP 502/503/504 and connection errors become `service_unavailable` (remote unreachable); other
-HTTP errors and invalid responses become `backend_error`. No remote service is deployed yet: the Colab side and
-its feasibility check remain the ARCH-02 Section 8 follow-up.
+HTTP errors and invalid responses become `backend_error`. Redirects are never followed (a 3xx answer is a
+`backend_error`), so the token only goes to the configured host. The URL must not contain credentials, a query
+or a fragment. No remote service is deployed yet: the Colab side and its feasibility check remain the ARCH-02
+Section 8 follow-up.
+
+The SDK starts the server subprocess with a minimal environment. `server_parameters()` therefore forwards
+`MCP_REMOTE_TOKEN` when it is set (`forward_env=` names other variables, for example the one given to
+`--remote-token-env`); nothing else from the client environment is passed.
 
 ### Timeouts, errors and logs
 
@@ -194,6 +212,10 @@ Successful results carry the same request ID in MCP `_meta`, outside `structured
 the server logs one line per call to stderr: `tool=... request_id=... status=... latency_ms=...`. Logs never
 contain arguments, scenario text, exception messages or tokens.
 
+`--log-level` applies only to this project's loggers. Library loggers (the MCP SDK, HTTP, model libraries) stay at
+`WARNING` even with `DEBUG`, because the SDK can log whole messages at debug level; any library record that is
+still written keeps only its logger name and level, without message arguments or tracebacks.
+
 ### Typed client helpers
 
 ```python
@@ -211,8 +233,10 @@ async with LiveToolsClient(parameters, timeout=120) as tools:
 ```
 
 Inputs are validated before sending and outputs against the shared contracts. Any failure raises
-`ToolCallError` with `code` (the server codes above, or `client_timeout`, `protocol_error`, `invalid_output`),
-`message` and `request_id`.
+`ToolCallError` with `code` (the server codes above, or `client_timeout`, `protocol_error`, `connection_error`,
+`invalid_output`), `message` and `request_id`. `connection_error` means the server could not start (for example a
+configuration error such as a missing token) or its process stopped. Only the fields the caller set are sent, so
+unset retrieval parameters take the server's configured values.
 
 ### MCP-02 tests
 
@@ -220,14 +244,19 @@ Inputs are validated before sending and outputs against the shared contracts. An
 stdio subprocesses through the test-only `tests/integration/fake_live_server.py`) cover discovery, schema-valid
 calls, malformed input, backend timeouts and failures, loading states, one-call-at-a-time execution, the remote
 adapter (auth, HTTPS rule, error mapping), Week 11 tools staying unavailable, sanitized logs and the typed client.
-They use synthetic services only: no model downloads, index, network or GPU.
+`tests/unit/test_mcp_review_fixes.py` adds regressions for the review: redirects never forwarding the token
+(real local HTTP servers), DEBUG logs without scenario text, queued calls that expire never running, configured
+retrieval defaults with partial overrides (local and remote), token forwarding to a real stdio server with a
+remote backend, the Week 11 binding guard, and shutdown during loading or a running call. They use synthetic
+services and local `127.0.0.1` HTTP servers only: no model downloads, index, external network or GPU.
 
 ## Verification
 
 ```bash
 uv sync --locked
 uv run pytest tests/unit/test_mcp_contracts.py tests/integration/test_mcp_stdio.py \
-  tests/unit/test_mcp_live_tools.py tests/integration/test_mcp_live_stdio.py
+  tests/unit/test_mcp_live_tools.py tests/integration/test_mcp_live_stdio.py \
+  tests/unit/test_mcp_review_fixes.py
 uv run pytest
 uv run ruff check .
 uv run ruff format --check src/asshole_ai_detector/mcp tests/unit/test_mcp_contracts.py tests/integration/test_mcp_stdio.py

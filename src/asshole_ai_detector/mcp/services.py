@@ -12,6 +12,7 @@ UNAVAILABLE_MESSAGES = {
     "loading": "The backend is still loading; retry shortly.",
     "load_failed": "The backend failed to load; check the server log and configuration.",
     "remote_unreachable": "The remote inference service is unreachable.",
+    "closed": "The backend has been shut down.",
 }
 
 
@@ -33,6 +34,14 @@ class ServiceTimeout(Exception):
 
 class BackendError(Exception):
     """A bound backend failed (model, index or remote error); details stay in logs."""
+
+
+class InvalidRequest(Exception):
+    """A request passed its schema but is invalid once server settings apply.
+
+    For example, retrieval parameters that break ``dense >= rerank >= evidence``
+    after being merged with the configured values. Reported as invalid_input.
+    """
 
 
 class InvalidServiceOutput(Exception):
@@ -57,7 +66,12 @@ class ServiceRegistry:
     ) -> None:
         async def validated_handler(request: BaseModel) -> BaseModel:
             # Validate here too so service adapters cannot bypass the boundary.
-            typed_request = contract.input_model.model_validate(request.model_dump())
+            # exclude_unset keeps which fields the caller actually set (e.g. a
+            # partial retrieval parameters override), so adapters can tell
+            # explicit values from schema defaults.
+            typed_request = contract.input_model.model_validate(
+                request.model_dump(exclude_unset=True)
+            )
             response = await handler(typed_request)
             if not isinstance(response, contract.output_model):
                 raise InvalidServiceOutput
