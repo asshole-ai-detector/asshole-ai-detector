@@ -241,7 +241,7 @@ def test_confidence_uses_top5_reranked_not_verdict_balanced_evidence():
     assert output.retry_performed is False
 
 
-def test_dense_top30_then_rerank_top15_caps():
+def test_default_20_10_5_and_explicit_30_15_5_caps():
     ids = [f"p{i:02d}" for i in range(1, 41)]
     cases = {pid: make_case(pid, (VERDICTS[i % 4],) * 5) for i, pid in enumerate(ids)}
     index = FakeIndex(ids, [0.01 * i for i in range(1, 41)])
@@ -252,18 +252,38 @@ def test_dense_top30_then_rerank_top15_caps():
         scored_count = len(pairs)
         return [0.99 - 0.01 * i for i in range(len(pairs))]
 
-    output = retrieve_similar_cases(
+    # Default config loaded from configs/default.yaml (dev-selected 20 -> 10 -> 5).
+    output_default = retrieve_similar_cases(
         {"neutralized_scenario": "A workplace disagreement."},
         index=index,
         get_case=cases.get,
         score_pairs=score_pairs,
         embed_query=unit_embed,
     )
+    assert index.last_n_results == 20
+    assert scored_count == 20
+    assert output_default.neighbors_considered == 10
+    assert len(output_default.retrieved_cases) == 5
 
+    # Explicit 30 -> 15 -> 5 override is still honored.
+    output_explicit = retrieve_similar_cases(
+        {
+            "neutralized_scenario": "A workplace disagreement.",
+            "parameters": {
+                "dense_top_k": 30,
+                "rerank_top_k": 15,
+                "evidence_top_k": 5,
+            },
+        },
+        index=index,
+        get_case=cases.get,
+        score_pairs=score_pairs,
+        embed_query=unit_embed,
+    )
     assert index.last_n_results == 30
     assert scored_count == 30
-    assert output.neighbors_considered == 15
-    assert len(output.retrieved_cases) == 5
+    assert output_explicit.neighbors_considered == 15
+    assert len(output_explicit.retrieved_cases) == 5
 
 
 # Comment selection, caps, word limit, and comment_id format ------------------
@@ -592,3 +612,141 @@ def test_retrieval_parameters_evidence_top_k_less_than_four():
     selected = select_balanced_evidence(hits, evidence_top_k=2)
     assert [item.post_id for item in selected] == ["p0", "p1"]
     assert RetrievalParameters(dense_top_k=4, rerank_top_k=4, evidence_top_k=2).evidence_top_k == 2
+
+
+def test_typed_request_and_partial_overrides_respect_configured_20_10_5():
+    ids = [f"p{i:02d}" for i in range(1, 41)]
+    cases = {pid: make_case(pid, (VERDICTS[i % 4],) * 5) for i, pid in enumerate(ids)}
+    index = FakeIndex(ids, [0.01 * i for i in range(1, 41)])
+    scored_counts: list[int] = []
+
+    def score_pairs(pairs: list[tuple[str, str]]) -> list[float]:
+        scored_counts.append(len(pairs))
+        # Score 0.48: below 0.50 default threshold, above 0.45 override.
+        return [0.48 - 0.005 * i for i in range(len(pairs))]
+
+    # Default RetrievalService loads configs/default.yaml (20 / 10 / 5 / 0.5).
+    service = RetrievalService(
+        index=index,
+        get_case=cases.get,
+        score_pairs=score_pairs,
+        embed_query=unit_embed,
+    )
+    assert service.config == RetrievalConfig.from_yaml()
+
+    # 1. Typed RetrieveSimilarCasesInput without explicit parameters uses 20/10/5.
+    typed_default = RetrieveSimilarCasesInput(
+        neutralized_scenario="A roommate disagreement.",
+        relationship="roommates",
+        trigger="chores",
+    )
+    out_typed_default = service.retrieve_similar_cases(typed_default)
+    assert index.last_n_results == 20
+    assert out_typed_default.neighbors_considered == 10
+    assert len(out_typed_default.retrieved_cases) == 5
+    # 0.48 < 0.50 default threshold -> retry fired once.
+    assert out_typed_default.retry_performed is True
+
+    # 2. Typed RetrieveSimilarCasesInput with partial parameter override keeps 20/10/5.
+    typed_partial = RetrieveSimilarCasesInput(
+        neutralized_scenario="A roommate disagreement.",
+        relationship="roommates",
+        trigger="chores",
+        parameters=RetrievalParameters(reranker_threshold=0.45),
+    )
+    out_typed_partial = service.retrieve_similar_cases(typed_partial)
+    assert index.last_n_results == 20
+    assert out_typed_partial.neighbors_considered == 10
+    assert len(out_typed_partial.retrieved_cases) == 5
+    # 0.48 >= 0.45 override -> retry did not fire.
+    assert out_typed_partial.retry_performed is False
+
+    # 3. MCP-style model_validate with partial parameters keeps 20/10/5.
+    mcp_validated = RetrieveSimilarCasesInput.model_validate(
+        {
+            "neutralized_scenario": "A roommate disagreement.",
+            "relationship": "roommates",
+            "trigger": "chores",
+            "parameters": {"reranker_threshold": 0.45},
+        }
+    )
+    out_mcp = service.retrieve_similar_cases(mcp_validated)
+    assert index.last_n_results == 20
+    assert out_mcp.neighbors_considered == 10
+    assert out_mcp.retry_performed is False
+
+    # 4. Dict with partial reranker_threshold override keeps 20/10/5.
+    out_dict_thresh = service.retrieve_similar_cases(
+        {
+            "neutralized_scenario": "A roommate disagreement.",
+            "relationship": "roommates",
+            "trigger": "chores",
+            "parameters": {"reranker_threshold": 0.45},
+        }
+    )
+    assert index.last_n_results == 20
+    assert out_dict_thresh.neighbors_considered == 10
+    assert out_dict_thresh.retry_performed is False
+
+    # 5. Dict with partial dense_top_k=12 (< schema default 15, >= configured 10)
+    # succeeds because rerank_top_k comes from configured 10, not schema default 15.
+    out_dict_dense = service.retrieve_similar_cases(
+        {
+            "neutralized_scenario": "A roommate disagreement.",
+            "parameters": {"dense_top_k": 12},
+        }
+    )
+    assert index.last_n_results == 12
+    assert out_dict_dense.neighbors_considered == 10
+    assert len(out_dict_dense.retrieved_cases) == 5
+
+    # 6. Explicit typed 30/15/5 override is respected.
+    typed_explicit = RetrieveSimilarCasesInput(
+        neutralized_scenario="A roommate disagreement.",
+        parameters=RetrievalParameters(
+            dense_top_k=30, rerank_top_k=15, evidence_top_k=5
+        ),
+    )
+    out_explicit = service.retrieve_similar_cases(typed_explicit)
+    assert index.last_n_results == 30
+    assert out_explicit.neighbors_considered == 15
+
+    # 7. Invalid partial overrides still fail Pydantic validation.
+    with pytest.raises(ValidationError):
+        service.retrieve_similar_cases(
+            {
+                "neutralized_scenario": "A roommate disagreement.",
+                "parameters": {"rerank_top_k": 25},
+            }
+        )
+    with pytest.raises(ValidationError):
+        service.retrieve_similar_cases(
+            {
+                "neutralized_scenario": "A roommate disagreement.",
+                "parameters": {"unknown_param": 1},
+            }
+        )
+    with pytest.raises(ValidationError):
+        service.retrieve_similar_cases(
+            {
+                "neutralized_scenario": "A roommate disagreement.",
+                "parameters": None,
+            }
+        )
+
+
+def test_unsorted_hits_and_bool_threshold_guard():
+    hits = [
+        RerankedHit("p_low", 0.30, 3, 0.3, make_case("p_low", ("YTA",) * 5)),
+        RerankedHit("p_high", 0.90, 1, 0.1, make_case("p_high", ("NTA",) * 5)),
+        RerankedHit("p_mid", 0.60, 2, 0.2, make_case("p_mid", ("NTA",) * 5)),
+    ]
+    conf, best = compute_retrieval_confidence(hits, top_n=2)
+    assert best == pytest.approx(0.90)
+    assert conf == pytest.approx(0.75)
+
+    evidence = select_balanced_evidence(hits, evidence_top_k=2)
+    assert [ev.post_id for ev in evidence] == ["p_high", "p_low"]
+
+    with pytest.raises(ValueError, match="rerank_retry_threshold"):
+        RetrievalConfig(rerank_retry_threshold=True)  # type: ignore[arg-type]

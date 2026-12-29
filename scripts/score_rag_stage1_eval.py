@@ -24,6 +24,7 @@ from asshole_ai_detector.rag.evaluation import (
     load_relevance_labels,
     require_evaluation_safe,
     score_stage1_evaluation,
+    validate_distinct_annotation_files,
 )
 
 
@@ -72,27 +73,47 @@ def main() -> None:
     run_report_path = args.run_dir / "stage1_run_report.json"
     rows_path = args.run_dir / "per_config_results.jsonl"
     key_path = args.run_dir / "blinded_key.json"
-    for required in (run_report_path, rows_path, key_path):
+    required_paths = [run_report_path, rows_path, key_path, args.annotator_a, args.annotator_b]
+    if args.adjudicated is not None:
+        required_paths.append(args.adjudicated)
+    for required in required_paths:
         if not required.exists():
-            parser.error(f"Missing required Stage 1 run file: {required}")
+            parser.error(f"Missing required Stage 1 file: {required}")
 
     run_report = json.loads(run_report_path.read_text(encoding="utf-8"))
     require_evaluation_safe(run_report.get("readiness", {}))
+    if run_report.get("golden_data_used") is not False:
+        raise ValueError(
+            "Refusing Stage 1 scoring: stage1_run_report.json must record "
+            "golden_data_used=False"
+        )
+    validate_distinct_annotation_files(args.annotator_a, args.annotator_b)
     per_config_rows = _load_jsonl(rows_path)
     blinded_key = json.loads(key_path.read_text(encoding="utf-8"))
 
-    expected_item_ids = set(blinded_key["items"])
-    labels_a = load_relevance_labels(
-        args.annotator_a, expected_item_ids=expected_item_ids
-    )
-    labels_b = load_relevance_labels(
-        args.annotator_b, expected_item_ids=expected_item_ids
-    )
+    labels_a = load_relevance_labels(args.annotator_a, blinded_key=blinded_key)
+    labels_b = load_relevance_labels(args.annotator_b, blinded_key=blinded_key)
     adjudicated = (
-        load_relevance_labels(args.adjudicated, expected_item_ids=expected_item_ids)
+        load_relevance_labels(args.adjudicated, blinded_key=blinded_key)
         if args.adjudicated is not None
         else None
     )
+
+    sample_size = run_report.get("sample_size")
+    if type(sample_size) is not int or sample_size < 1:
+        raise ValueError(
+            f"stage1_run_report.json has invalid sample_size: {sample_size!r}"
+        )
+    candidate_configs = run_report.get("candidate_configs")
+    if not isinstance(candidate_configs, list) or not candidate_configs:
+        raise ValueError(
+            "stage1_run_report.json must list non-empty 'candidate_configs'"
+        )
+    sample_label_counts = run_report.get("sample_label_counts")
+    if not isinstance(sample_label_counts, dict):
+        raise TypeError(
+            "stage1_run_report.json must include a 'sample_label_counts' mapping"
+        )
 
     scored = score_stage1_evaluation(
         per_config_rows,
@@ -100,7 +121,10 @@ def main() -> None:
         labels_a,
         labels_b,
         adjudicated_labels=adjudicated,
-        configs_metadata=run_report.get("candidate_configs"),
+        configs_metadata=candidate_configs,
+        expected_sample_size=sample_size,
+        expected_label_counts=sample_label_counts,
+        run_report=run_report,
     )
 
     eval_report = {

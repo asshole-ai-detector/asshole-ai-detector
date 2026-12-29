@@ -15,6 +15,7 @@ from asshole_ai_detector.rag.retrieval import RetrievalConfig, RetrievalService
 from asshole_ai_detector.schemas.case import VERDICTS
 from asshole_ai_detector.schemas.tools import (
     RetrievalParameters,
+    RetrieveSimilarCasesInput,
     RetrieveSimilarCasesOutput,
 )
 
@@ -146,19 +147,25 @@ def test_rag06_full_pipeline_on_persisted_chroma_index(tmp_path):
             ),
         )
 
-        # 1. Normal high-confidence query
+        # 1. Normal high-confidence query (typed request inherits service config 20/15/5)
         result = service.retrieve_similar_cases(
-            {
-                "neutralized_scenario": "My roommate refused to pay utilities.",
-                "parameters": RetrievalParameters(
-                    dense_top_k=20, rerank_top_k=15, evidence_top_k=5
-                ).model_dump(),
-            }
+            RetrieveSimilarCasesInput(
+                neutralized_scenario="My roommate refused to pay utilities.",
+            )
         )
         assert isinstance(result, RetrieveSimilarCasesOutput)
         assert result.neighbors_considered == 15
         assert len(result.retrieved_cases) == 5
         assert result.retry_performed is False
+        # Partial typed override also keeps service config 20/15/5.
+        result_partial = service.retrieve_similar_cases(
+            RetrieveSimilarCasesInput(
+                neutralized_scenario="My roommate refused to pay utilities.",
+                parameters=RetrievalParameters(reranker_threshold=0.45),
+            )
+        )
+        assert result_partial.neighbors_considered == 15
+        assert len(result_partial.retrieved_cases) == 5
         # Verify confidence is mean of top-5 reranked (0.95..0.91 = 0.93),
         # strictly higher than the verdict-balanced displayed subset mean.
         assert result.retrieval_confidence == pytest.approx(0.93)

@@ -12,17 +12,24 @@ Milestone 2 Sections 3.5 and 3.9: implements the full schema-validated `retrieve
    - Relevance-weighted four-verdict `neighbor_verdict_distribution` (`NTA`, `YTA`, `ESH`, `NAH`), `disputed_share`, and normalized 4-class Shannon entropy (`retrieval_disagreement`).
    - `retrieval_confidence` is the mean reranker score of the **top-5 reranked neighbors** (not the displayed verdict-balanced subset).
 4. **Verdict-balanced evidence selection**: up to 5 evidence cases, up to 3 comments per case (one per distinct verdict, truncated to $\le 60$ words, IDs `post_id#rank`).
-5. **Single deterministic retry**: when no candidates are returned or `best_reranker_score < reranker_threshold` (initially `0.5`) on a non-empty index, `build_retry_query` builds a deterministic query from `relationship`, `trigger`, and `actions` (no LLM call) and retries at most once, keeping whichever attempt scores higher so retrying never degrades evidence quality.
+5. **Single deterministic retry**: when no candidates are returned or `best_reranker_score < reranker_threshold` (initially `0.5`) on a non-empty index, `build_retry_query` builds a deterministic query from `relationship`, `trigger`, and `actions` (no LLM call) and retries at most once, keeping whichever attempt scores higher (breaking ties in favor of the retry) so retrying never degrades evidence quality.
+
+Omitted or partially specified `parameters` on both mapping requests and typed `RetrieveSimilarCasesInput` requests inherit configured defaults (`20/10/5`) from `RetrievalConfig` (`configs/default.yaml`) rather than falling back to the initial `30/15/5` schema defaults.
 
 Offline index ingestion remains strictly in `rag/index.py` and is never exposed at runtime.
 
-## Evaluation-safe index enforcement
+## Evaluation-safe index and scoring integrity enforcement
 
 Both `scripts/run_rag_stage1_dev.py` and `scripts/score_rag_stage1_eval.py` enforce `require_evaluation_safe(readiness)`:
 
 - `run_rag_stage1_dev.py` opens and verifies the RAG-02 index and checks `readiness["evaluation_safe"]` **before** loading the embedding/reranker models or running any retrieval.
 - If the prepared export has not completed the RAG-04 semantic scan (`semantic_near_duplicate_scan != "completed"`) or the index was not built and opened with `--semantic-audit` (`index_purpose != "evaluation_guarded"`), both scripts fail fast with a `ValueError`.
 - Sampled development story IDs are also verified to be excluded from the held-out Golden pool and absent from the ChromaDB index.
+- `score_rag_stage1_eval.py` additionally enforces evaluation integrity before computing metrics:
+  - Rejects `stage1_run_report.json` if `golden_data_used` is not `False`.
+  - Rejects identical annotator inputs (same resolved path or identical normalized file contents).
+  - Verifies `query_blind_id` and `candidate_blind_id` columns/fields (when present) against `blinded_key.json`.
+  - Verifies `per_config_results.jsonl` is complete and consistent with `stage1_run_report.json` (`candidate_configs`, `sample_size`, `sample_label_counts`) and `blinded_key.json` (exact pooled pair set and `config_ranks`).
 
 ## Stage 1 dev run (automated diagnostics)
 
@@ -85,6 +92,7 @@ Before freezing `rerank_retry_threshold` in `configs/default.yaml`, validate the
 - Reports IDs and aggregate metrics only (never raw story text):
   - `retry_triggered_count` / `retry_trigger_rate`
   - `retry_improved_count` / `retry_improved_rate_among_triggered`
+  - `retry_tied_selected_count` (retries selected on exact score/confidence ties, distinct from initial-evidence retention)
   - `retry_kept_initial_count` and `degraded_count` (verifying zero degradation)
   - `evidence_changed_count`
   - `mean_best_score_delta_all` / `mean_best_score_delta_triggered`

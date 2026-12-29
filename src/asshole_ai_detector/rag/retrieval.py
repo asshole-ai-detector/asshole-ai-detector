@@ -3,8 +3,10 @@
 Implements the Milestone 2 Section 3.5 ``retrieve_similar_cases`` pipeline:
 1. Lowercased query truncated to 1,024 tokens (700 head + 324 tail) with the
    query-only instruction prefix when using ``Embedder``.
-2. Dense top-30 lookup in ChromaDB + case-store resolution.
-3. Qwen3-Reranker-0.6B scoring -> keep top-15.
+2. Dense top-k lookup in ChromaDB (initial 30, dev-selected 20 in
+   ``configs/default.yaml``) + case-store resolution.
+3. Qwen3-Reranker-0.6B scoring -> keep top-k (initial 15, dev-selected 10 in
+   ``configs/default.yaml``).
 4. Relevance-weighted four-verdict neighbor distribution (NTA/YTA/ESH/NAH),
    ``disputed_share``, and normalized 4-class Shannon entropy
    (``retrieval_disagreement``).
@@ -26,7 +28,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from math import isfinite, sqrt
 from pathlib import Path
-from typing import Any, Protocol, Self
+from typing import Any, Literal, Protocol, Self
 
 import yaml
 
@@ -50,8 +52,8 @@ from asshole_ai_detector.schemas.tools import (
 )
 
 EMBEDDING_DIMENSIONS = 1024
-DEFAULT_TOP_K = 30
-DEFAULT_RERANK_TOP_K = 15
+DEFAULT_TOP_K = 20
+DEFAULT_RERANK_TOP_K = 10
 DEFAULT_EVIDENCE_CASES = 5
 DEFAULT_COMMENTS_PER_CASE = 3
 DEFAULT_COMMENT_WORD_LIMIT = 60
@@ -117,7 +119,8 @@ class RetrievalConfig:
         if self.comment_word_limit > 60:
             raise ValueError("comment_word_limit cannot exceed 60 (schema contract)")
         if (
-            not isfinite(self.rerank_retry_threshold)
+            isinstance(self.rerank_retry_threshold, bool)
+            or not isfinite(self.rerank_retry_threshold)
             or not 0.0 <= self.rerank_retry_threshold <= 1.0
         ):
             raise ValueError("rerank_retry_threshold must be in [0, 1]")
@@ -366,8 +369,9 @@ def compute_retrieval_confidence(
     if not reranked:
         return 0.0, 0.0
 
-    best_score = float(reranked[0].rerank_score)
-    top_slice = reranked[:top_n]
+    ordered = sorted(reranked, key=lambda hit: (-hit.rerank_score, hit.dense_rank))
+    best_score = float(ordered[0].rerank_score)
+    top_slice = ordered[:top_n]
     mean_score = sum(hit.rerank_score for hit in top_slice) / len(top_slice)
     # Guard float rounding so confidence never exceeds best_score.
     return min(best_score, max(0.0, float(mean_score))), best_score
@@ -393,11 +397,12 @@ def select_balanced_evidence(
     if not reranked:
         return []
 
+    ordered = sorted(reranked, key=lambda hit: (-hit.rerank_score, hit.dense_rank))
     selected: list[RerankedHit] = []
     seen_verdicts: set[str] = set()
     selected_ids: set[str] = set()
 
-    for hit in reranked:
+    for hit in ordered:
         verdict = hit.case.derived_fields.top_verdict
         if verdict in seen_verdicts:
             continue
@@ -408,7 +413,7 @@ def select_balanced_evidence(
             break
 
     if len(selected) < evidence_top_k:
-        for hit in reranked:
+        for hit in ordered:
             if hit.post_id in selected_ids:
                 continue
             selected.append(hit)
@@ -503,21 +508,60 @@ def build_retrieval_output(
     )
 
 
+@dataclass(frozen=True)
+class _RetrievalTrace:
+    """Internal execution trace distinguishing initial vs. retry selection."""
+
+    output: RetrieveSimilarCasesOutput
+    initial_hits: list[RerankedHit]
+    retry_hits: list[RerankedHit] | None
+    selected_attempt: Literal["initial", "retry"]
+
+
 def _validate_input(
     request: RetrieveSimilarCasesInput | Mapping[str, Any],
+    *,
+    default_parameters: RetrievalParameters | None = None,
 ) -> RetrieveSimilarCasesInput:
-    payload = (
-        request.model_dump()
-        if isinstance(request, RetrieveSimilarCasesInput)
-        else request
+    """Validate input while filling unset parameters from configured defaults.
+
+    Handles both raw mappings (omitted or partial ``parameters`` dicts) and
+    typed ``RetrieveSimilarCasesInput`` objects (where ``model_fields_set``
+    tracks which fields were explicitly provided vs. filled by schema defaults).
+    """
+    base_params = (
+        default_parameters.model_dump() if default_parameters is not None else None
     )
+
+    payload: Any
+    if isinstance(request, RetrieveSimilarCasesInput):
+        payload = request.model_dump()
+        if base_params is not None:
+            if "parameters" not in request.model_fields_set:
+                payload["parameters"] = dict(base_params)
+            elif isinstance(request.parameters, RetrievalParameters):
+                overrides = request.parameters.model_dump(exclude_unset=True)
+                payload["parameters"] = {**base_params, **overrides}
+    elif isinstance(request, Mapping):
+        payload = dict(request)
+        if base_params is not None:
+            if "parameters" not in payload:
+                payload["parameters"] = dict(base_params)
+            elif isinstance(payload["parameters"], Mapping):
+                payload["parameters"] = {**base_params, **payload["parameters"]}
+            elif isinstance(payload["parameters"], RetrievalParameters):
+                overrides = payload["parameters"].model_dump(exclude_unset=True)
+                payload["parameters"] = {**base_params, **overrides}
+    else:
+        payload = request
+
     validated = RetrieveSimilarCasesInput.model_validate(payload)
     if not validated.neutralized_scenario.strip():
         raise ValueError("neutralized_scenario cannot be blank")
     return validated
 
 
-def retrieve_similar_cases(
+def _execute_retrieval(
     request: RetrieveSimilarCasesInput | Mapping[str, Any],
     *,
     index: VectorIndex,
@@ -526,30 +570,31 @@ def retrieve_similar_cases(
     embedder: Embedder | None = None,
     embed_query: Callable[[str], Sequence[float]] | None = None,
     cap_text: Callable[[str], str] | None = None,
-    comments_per_case: int = DEFAULT_COMMENTS_PER_CASE,
-    comment_word_limit: int = DEFAULT_COMMENT_WORD_LIMIT,
-) -> RetrieveSimilarCasesOutput:
-    """Execute the full Section 3.5 ``retrieve_similar_cases`` pipeline.
-
-    Supply either ``embedder`` (recommended: automatically applies the 700+324
-    token cap and query-only instruction prefix to queries and the 700+324 cap
-    to reranker inputs) or a custom ``embed_query`` callable (with optional
-    ``cap_text``) for lightweight tests.
-
-    Retry semantics: if no candidates are returned or ``best_reranker_score <
-    parameters.reranker_threshold`` (default 0.5) and structured fields
-    (``relationship`` / ``trigger`` / ``actions``) produce a distinct query on a
-    non-empty index, retrieval runs at most once more with no generative LLM
-    call. ``retry_performed`` is set to ``True``, and the higher-scoring attempt
-    (ties broken in favor of the retry) is returned so retrying never degrades
-    evidence quality.
-    """
+    config: RetrievalConfig | None = None,
+    comments_per_case: int | None = None,
+    comment_word_limit: int | None = None,
+) -> _RetrievalTrace:
+    """Execute Section 3.5 retrieval and return both validated output and trace."""
     if embedder is not None and embed_query is not None:
         raise ValueError("Pass either embedder or embed_query, not both")
     if embedder is None and embed_query is None:
         raise ValueError("Either embedder or embed_query must be provided")
 
-    validated = _validate_input(request)
+    active_config = config if config is not None else RetrievalConfig.from_yaml()
+    resolved_comments_per_case = (
+        active_config.comments_per_case
+        if comments_per_case is None
+        else comments_per_case
+    )
+    resolved_comment_word_limit = (
+        active_config.comment_word_limit
+        if comment_word_limit is None
+        else comment_word_limit
+    )
+
+    validated = _validate_input(
+        request, default_parameters=active_config.to_parameters()
+    )
     params = validated.parameters
 
     if embedder is not None:
@@ -586,7 +631,9 @@ def retrieve_similar_cases(
     initial_confidence, initial_best = compute_retrieval_confidence(initial_hits)
 
     chosen_hits = initial_hits
+    retry_hits: list[RerankedHit] | None = None
     retry_performed = False
+    selected_attempt: Literal["initial", "retry"] = "initial"
 
     needs_retry = (
         not initial_hits or initial_best < params.reranker_threshold
@@ -612,14 +659,67 @@ def retrieve_similar_cases(
                 initial_confidence,
             ):
                 chosen_hits = retry_hits
+                selected_attempt = "retry"
 
-    return build_retrieval_output(
+    output = build_retrieval_output(
         chosen_hits,
         evidence_top_k=params.evidence_top_k,
-        comments_per_case=comments_per_case,
-        comment_word_limit=comment_word_limit,
+        comments_per_case=resolved_comments_per_case,
+        comment_word_limit=resolved_comment_word_limit,
         retry_performed=retry_performed,
     )
+    return _RetrievalTrace(
+        output=output,
+        initial_hits=initial_hits,
+        retry_hits=retry_hits,
+        selected_attempt=selected_attempt,
+    )
+
+
+def retrieve_similar_cases(
+    request: RetrieveSimilarCasesInput | Mapping[str, Any],
+    *,
+    index: VectorIndex,
+    get_case: Callable[[str], AITACase | None],
+    score_pairs: ScorePairs,
+    embedder: Embedder | None = None,
+    embed_query: Callable[[str], Sequence[float]] | None = None,
+    cap_text: Callable[[str], str] | None = None,
+    config: RetrievalConfig | None = None,
+    comments_per_case: int | None = None,
+    comment_word_limit: int | None = None,
+) -> RetrieveSimilarCasesOutput:
+    """Execute the full Section 3.5 ``retrieve_similar_cases`` pipeline.
+
+    Supply either ``embedder`` (recommended: automatically applies the 700+324
+    token cap and query-only instruction prefix to queries and the 700+324 cap
+    to reranker inputs) or a custom ``embed_query`` callable (with optional
+    ``cap_text``) for lightweight tests.
+
+    Omitted or partially specified ``parameters`` inherit defaults from
+    ``config`` (or ``RetrievalConfig.from_yaml()`` when ``config`` is ``None``)
+    for both mapping inputs and typed ``RetrieveSimilarCasesInput`` requests.
+
+    Retry semantics: if no candidates are returned or ``best_reranker_score <
+    parameters.reranker_threshold`` (default 0.5) and structured fields
+    (``relationship`` / ``trigger`` / ``actions``) produce a distinct query on a
+    non-empty index, retrieval runs at most once more with no generative LLM
+    call. ``retry_performed`` is set to ``True``, and the higher-scoring attempt
+    (ties broken in favor of the retry) is returned so retrying never degrades
+    evidence quality.
+    """
+    return _execute_retrieval(
+        request,
+        index=index,
+        get_case=get_case,
+        score_pairs=score_pairs,
+        embedder=embedder,
+        embed_query=embed_query,
+        cap_text=cap_text,
+        config=config,
+        comments_per_case=comments_per_case,
+        comment_word_limit=comment_word_limit,
+    ).output
 
 
 class RetrievalService:
@@ -646,16 +746,12 @@ class RetrievalService:
         self.embedder = embedder
         self.embed_query = embed_query
         self.cap_text = cap_text
-        self.config = config or RetrievalConfig()
+        self.config = config if config is not None else RetrievalConfig.from_yaml()
 
     def retrieve_similar_cases(
         self, request: RetrieveSimilarCasesInput | Mapping[str, Any]
     ) -> RetrieveSimilarCasesOutput:
         """Validate input, run retrieval + reranking + evidence selection, validate output."""
-        if isinstance(request, Mapping) and "parameters" not in request:
-            enriched = dict(request)
-            enriched["parameters"] = self.config.to_parameters().model_dump()
-            request = enriched
         return retrieve_similar_cases(
             request,
             index=self.index,
@@ -664,6 +760,7 @@ class RetrievalService:
             embedder=self.embedder,
             embed_query=self.embed_query,
             cap_text=self.cap_text,
+            config=self.config,
             comments_per_case=self.config.comments_per_case,
             comment_word_limit=self.config.comment_word_limit,
         )

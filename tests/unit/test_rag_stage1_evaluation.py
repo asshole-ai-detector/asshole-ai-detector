@@ -295,6 +295,7 @@ def test_score_cli_preserves_index_audit_and_writes_report(monkeypatch, tmp_path
         json.dumps(
             {
                 "issue": "RAG-06",
+                "golden_data_used": False,
                 "index": {
                     "build_id": "build_abc123",
                     "semantic_selection_audit_id": "audit_xyz789",
@@ -305,6 +306,10 @@ def test_score_cli_preserves_index_audit_and_writes_report(monkeypatch, tmp_path
                 "sample_label_counts": {"NTA": 1, "DISPUTED": 1},
                 "seed": 42,
                 "candidate_configs": [c.to_dict() for c in cfg],
+                "blinded_worksheet_summary": {
+                    "n_queries": 2,
+                    "n_unique_pairs": len(key["items"]),
+                },
             }
         ),
         encoding="utf-8",
@@ -314,13 +319,29 @@ def test_score_cli_preserves_index_audit_and_writes_report(monkeypatch, tmp_path
     ann_b = tmp_path / "ann_b.csv"
     for path, flip in ((ann_a, False), (ann_b, True)):
         with path.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=["item_id", "relevance_label"])
+            writer = csv.DictWriter(
+                handle,
+                fieldnames=[
+                    "item_id",
+                    "query_blind_id",
+                    "candidate_blind_id",
+                    "relevance_label",
+                ],
+            )
             writer.writeheader()
             for idx, item_id in enumerate(sorted(key["items"])):
+                entry = key["items"][item_id]
                 label = "relevant" if idx % 2 == 0 else "not_relevant"
                 if flip and idx == 0:
                     label = "partially_relevant"
-                writer.writerow({"item_id": item_id, "relevance_label": label})
+                writer.writerow(
+                    {
+                        "item_id": item_id,
+                        "query_blind_id": entry["query_blind_id"],
+                        "candidate_blind_id": entry["candidate_blind_id"],
+                        "relevance_label": label,
+                    }
+                )
 
     script = runpy.run_path(str(SCORE_SCRIPT), run_name="not_main")["main"].__globals__
     monkeypatch.setattr(
@@ -369,7 +390,6 @@ def test_run_stage1_cli_refuses_non_empty_output_dir(monkeypatch, tmp_path):
 
     # Verify parse_candidate_configs is reachable in script namespace.
     assert callable(script["parse_candidate_configs"])
-    assert SimpleNamespace(ok=True).ok
 
 
 def test_require_evaluation_safe_enforces_true_flag():
@@ -601,8 +621,347 @@ def test_evaluate_retry_workflow_measures_actual_retry_gain_and_non_degradation(
     assert at_050["retry_trigger_rate"] == pytest.approx(0.5)
     assert at_050["retry_improved_count"] == 1
     assert at_050["retry_improved_rate_among_triggered"] == pytest.approx(0.5)
+    assert at_050["retry_tied_selected_count"] == 0
     assert at_050["retry_kept_initial_count"] == 1
     assert at_050["degraded_count"] == 0
     assert at_050["mean_best_score_delta_triggered"] == pytest.approx((0.50 + 0.0) / 2)
     assert at_050["mean_best_score_delta_all"] > 0.0
     assert at_050["mean_confidence_delta_triggered"] > 0.0
+
+
+def _build_valid_stage1_run_fixture(tmp_path: Path):
+    q1 = make_case("q1", "NTA")
+    q2 = make_case("q2", "DISPUTED")
+    pool = [
+        make_case("c1", "NTA"),
+        make_case("c2", "DISPUTED"),
+        make_case("c3", "YTA"),
+        make_case("c4", "ESH"),
+        make_case("c5", "NAH"),
+    ]
+    cfgs = parse_candidate_configs("4:4:3,5:5:3")
+    dense = [DenseHit(c.post_id, 0.1 * (i + 1), c) for i, c in enumerate(pool)]
+    smap = {c.post_id: 0.85 - 0.15 * i for i, c in enumerate(pool)}
+    outputs_by_q = {
+        "q1": evaluate_configs_from_pool(dense, smap, cfgs),
+        "q2": evaluate_configs_from_pool(dense, smap, cfgs),
+    }
+    queries = {"q1": q1, "q2": q2}
+    run_dir = tmp_path / "run"
+    worksheet, key = build_blinded_worksheet(queries, outputs_by_q, seed=42)
+    write_blinded_packet(run_dir, worksheet, key)
+
+    rows = [
+        summarize_config_row(queries[qid], cfg.name, outputs_by_q[qid][cfg.name])
+        for qid in ("q1", "q2")
+        for cfg in cfgs
+    ]
+    (run_dir / "per_config_results.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    run_report = {
+        "issue": "RAG-06",
+        "golden_data_used": False,
+        "index": {
+            "build_id": "build_abc123",
+            "semantic_selection_audit_id": "audit_xyz789",
+        },
+        "readiness": {"evaluation_safe": True, "note": "guarded"},
+        "models": {"embedding": {}, "reranker": {}},
+        "sample_size": 2,
+        "sample_label_counts": {"NTA": 1, "DISPUTED": 1},
+        "seed": 42,
+        "candidate_configs": [c.to_dict() for c in cfgs],
+        "blinded_worksheet_summary": {
+            "n_queries": 2,
+            "n_unique_pairs": len(key["items"]),
+        },
+    }
+    (run_dir / "stage1_run_report.json").write_text(
+        json.dumps(run_report), encoding="utf-8"
+    )
+
+    ann_a = tmp_path / "ann_a.csv"
+    ann_b = tmp_path / "ann_b.csv"
+    for path, flip in ((ann_a, False), (ann_b, True)):
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(
+                handle,
+                fieldnames=[
+                    "item_id",
+                    "query_blind_id",
+                    "candidate_blind_id",
+                    "relevance_label",
+                ],
+            )
+            writer.writeheader()
+            for idx, item_id in enumerate(sorted(key["items"])):
+                entry = key["items"][item_id]
+                label = "relevant" if idx % 2 == 0 else "not_relevant"
+                if flip and idx == 0:
+                    label = "partially_relevant"
+                writer.writerow(
+                    {
+                        "item_id": item_id,
+                        "query_blind_id": entry["query_blind_id"],
+                        "candidate_blind_id": entry["candidate_blind_id"],
+                        "relevance_label": label,
+                    }
+                )
+    return run_dir, ann_a, ann_b, key, rows, run_report
+
+
+def test_score_cli_rejects_identical_annotation_inputs(monkeypatch, tmp_path):
+    run_dir, ann_a, _ann_b, _key, _rows, _report = _build_valid_stage1_run_fixture(tmp_path)
+    script = runpy.run_path(str(SCORE_SCRIPT), run_name="not_main")["main"].__globals__
+
+    # 1. Exact same path passed for both annotators.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "score_rag_stage1_eval.py",
+            "--run-dir",
+            str(run_dir),
+            "--annotator-a",
+            str(ann_a),
+            "--annotator-b",
+            str(ann_a),
+        ],
+    )
+    with pytest.raises(ValueError, match="distinct files"):
+        script["main"]()
+
+    # 2. Separate copy with identical contents (even with CRLF line endings).
+    ann_copy = tmp_path / "ann_copy.csv"
+    ann_copy.write_bytes(ann_a.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "score_rag_stage1_eval.py",
+            "--run-dir",
+            str(run_dir),
+            "--annotator-a",
+            str(ann_a),
+            "--annotator-b",
+            str(ann_copy),
+        ],
+    )
+    with pytest.raises(ValueError, match="identical contents"):
+        script["main"]()
+
+
+def test_score_cli_rejects_mismatched_annotation_blind_ids(monkeypatch, tmp_path):
+    run_dir, ann_a, ann_b, key, _rows, _report = _build_valid_stage1_run_fixture(tmp_path)
+    script = runpy.run_path(str(SCORE_SCRIPT), run_name="not_main")["main"].__globals__
+
+    # Tamper query_blind_id on row 1 of annotator B (simulating a CSV from another run).
+    with ann_b.open(encoding="utf-8", newline="") as handle:
+        b_rows = list(csv.DictReader(handle))
+    b_rows[0]["query_blind_id"] = "Q-999"
+    with ann_b.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(b_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(b_rows)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "score_rag_stage1_eval.py",
+            "--run-dir",
+            str(run_dir),
+            "--annotator-a",
+            str(ann_a),
+            "--annotator-b",
+            str(ann_b),
+        ],
+    )
+    with pytest.raises(ValueError, match="mismatched query_blind_id"):
+        script["main"]()
+
+    # Also verify JSON label files with mismatched candidate_blind_id are rejected.
+    bad_json = tmp_path / "bad_b.json"
+    bad_json.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "item_id": item_id,
+                        "query_blind_id": entry["query_blind_id"],
+                        "candidate_blind_id": "C-9999" if idx == 0 else entry["candidate_blind_id"],
+                        "relevance_label": "relevant",
+                    }
+                    for idx, (item_id, entry) in enumerate(sorted(key["items"].items()))
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="mismatched candidate_blind_id"):
+        load_relevance_labels(bad_json, blinded_key=key)
+
+
+def test_score_cli_rejects_incomplete_or_mismatched_results(monkeypatch, tmp_path):
+    run_dir, ann_a, ann_b, key, rows, run_report = _build_valid_stage1_run_fixture(tmp_path)
+    script = runpy.run_path(str(SCORE_SCRIPT), run_name="not_main")["main"].__globals__
+    argv = [
+        "score_rag_stage1_eval.py",
+        "--run-dir",
+        str(run_dir),
+        "--annotator-a",
+        str(ann_a),
+        "--annotator-b",
+        str(ann_b),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    # 1. Empty per_config_results.jsonl.
+    (run_dir / "per_config_results.jsonl").write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty"):
+        script["main"]()
+
+    # 2. Truncated per_config_results.jsonl (missing one query row for one config).
+    (run_dir / "per_config_results.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows[:-1]) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Incomplete or mismatched"):
+        script["main"]()
+
+    # 3. Truncated to only 1 query across all configs while sample_size == 2.
+    one_query_rows = [r for r in rows if r["query_post_id"] == "q1"]
+    (run_dir / "per_config_results.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in one_query_rows) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="expected sample_size=2"):
+        script["main"]()
+
+    # 4. Missing an entire config listed in candidate_configs.
+    one_cfg_rows = [r for r in rows if r["config_name"] == "dense4_rerank4_ev3"]
+    (run_dir / "per_config_results.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in one_cfg_rows) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="missing config"):
+        script["main"]()
+
+    # 5. Duplicate (config_name, query_post_id) row.
+    (run_dir / "per_config_results.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in [*rows, rows[0]]) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Duplicate per_config_results row"):
+        script["main"]()
+
+    # 6. Restore valid rows, but corrupt golden_data_used in stage1_run_report.json.
+    (run_dir / "per_config_results.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    bad_report = {**run_report, "golden_data_used": True}
+    (run_dir / "stage1_run_report.json").write_text(
+        json.dumps(bad_report), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="golden_data_used=False"):
+        script["main"]()
+
+    # 7. Restore report, but corrupt blinded_key config_ranks (mismatched key).
+    (run_dir / "stage1_run_report.json").write_text(
+        json.dumps(run_report), encoding="utf-8"
+    )
+    bad_key = json.loads(json.dumps(key))
+    first_item = min(bad_key["items"])
+    first_cfg = next(iter(bad_key["items"][first_item]["config_ranks"]))
+    bad_key["items"][first_item]["config_ranks"][first_cfg] = 99
+    (run_dir / "blinded_key.json").write_text(json.dumps(bad_key), encoding="utf-8")
+    with pytest.raises(ValueError, match="config_ranks mismatch"):
+        script["main"]()
+
+
+def test_evaluate_retry_workflow_tracks_tie_selection_distinct_from_kept_initial():
+    cases = {
+        f"c{i}": make_case(f"c{i}", VERDICTS[i % 4]) for i in range(6)
+    }
+    observed_n_results: list[int] = []
+
+    class FakeIndex:
+        def count(self) -> int:
+            return len(cases)
+
+        def query(self, *, query_embeddings, n_results, include):
+            observed_n_results.append(n_results)
+            ids = sorted(cases)[:n_results]
+            return {"ids": [ids], "distances": [[0.1 * (i + 1) for i in range(len(ids))]]}
+
+    def embed_query(text: str) -> list[float]:
+        return [1.0] + [0.0] * 1023
+
+    # q_tie_diff: initial top is c0 (0.40) and others 0.30; retry flips top to c1 (0.40)
+    #   and others 0.30 -> exact score & confidence tie -> retry selected, evidence changed!
+    # q_tie_same: initial and retry produce identical scores (0.40, 0.30, ...) and same IDs
+    #   -> exact tie -> retry still selected (NOT kept_initial)!
+    # q_worse: initial (0.40) > retry (0.20) -> retry discarded, initial genuinely retained!
+    def score_pairs(pairs: list[tuple[str, str]]) -> list[float]:
+        scores: list[float] = []
+        for query, doc in pairs:
+            q_lower = query.lower()
+            if "relationship: tie_diff" in q_lower:
+                scores.append(0.40 if "Title c1\n" in doc else 0.30)
+            elif "relationship: worse_retry" in q_lower:
+                scores.append(0.20)
+            else:
+                scores.append(0.40 if "Title c0\n" in doc else 0.30)
+        return scores
+
+    # Intentionally omit parameters on q_tie_diff to verify 20/10/5 default resolution too.
+    requests = [
+        {
+            "neutralized_scenario": "q_tie_diff_init vague conflict",
+            "relationship": "tie_diff",
+            "trigger": "shared cost",
+        },
+        {
+            "neutralized_scenario": "q_tie_same_init vague conflict",
+            "relationship": "tie_same",
+            "trigger": "shared cost",
+            "parameters": {"dense_top_k": 6, "rerank_top_k": 5, "evidence_top_k": 2},
+        },
+        {
+            "neutralized_scenario": "q_worse_init vague conflict",
+            "relationship": "worse_retry",
+            "trigger": "shared cost",
+            "parameters": {"dense_top_k": 6, "rerank_top_k": 5, "evidence_top_k": 2},
+        },
+    ]
+
+    report = evaluate_retry_workflow(
+        requests,
+        [0.50],
+        index=FakeIndex(),
+        get_case=cases.get,
+        score_pairs=score_pairs,
+        embed_query=embed_query,
+        query_ids=["q_tie_diff", "q_tie_same", "q_worse"],
+    )
+
+    at_050 = report["thresholds"][0]
+    assert at_050["retry_triggered_count"] == 3
+    assert at_050["retry_improved_count"] == 0
+    assert at_050["retry_tied_selected_count"] == 2
+    assert at_050["retry_kept_initial_count"] == 1
+    assert at_050["degraded_count"] == 0
+    assert at_050["evidence_changed_count"] == 1
+
+    by_qid = {row["query_id"]: row for row in at_050["per_query"]}
+    assert by_qid["q_tie_diff"]["selected_attempt"] == "retry"
+    assert by_qid["q_tie_diff"]["tied_selected"] is True
+    assert by_qid["q_tie_diff"]["kept_initial"] is False
+    assert by_qid["q_tie_diff"]["evidence_changed"] is True
+
+    assert by_qid["q_tie_same"]["selected_attempt"] == "retry"
+    assert by_qid["q_tie_same"]["tied_selected"] is True
+    assert by_qid["q_tie_same"]["kept_initial"] is False
+    assert by_qid["q_tie_same"]["evidence_changed"] is False
+
+    assert by_qid["q_worse"]["selected_attempt"] == "initial"
+    assert by_qid["q_worse"]["tied_selected"] is False
+    assert by_qid["q_worse"]["kept_initial"] is True
+    assert by_qid["q_worse"]["evidence_changed"] is False

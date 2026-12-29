@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from random import Random
 from typing import Any, Literal
@@ -35,10 +37,12 @@ from asshole_ai_detector.rag.retrieval import (
     DEFAULT_COMMENT_WORD_LIMIT,
     DEFAULT_COMMENTS_PER_CASE,
     DenseHit,
+    RetrievalConfig,
     VectorIndex,
+    _execute_retrieval,
+    _validate_input,
     build_retrieval_output,
     build_retry_query,
-    retrieve_similar_cases,
 )
 from asshole_ai_detector.schemas.case import VERDICTS, AITACase
 from asshole_ai_detector.schemas.tools import (
@@ -445,17 +449,62 @@ def normalize_relevance_label(raw: str) -> RelevanceLabel:
     return label
 
 
+def validate_distinct_annotation_files(path_a: Path, path_b: Path) -> None:
+    """Refuse identical file paths or byte/content-identical annotator files."""
+    resolved_a = Path(path_a).resolve()
+    resolved_b = Path(path_b).resolve()
+    if resolved_a == resolved_b:
+        raise ValueError(
+            "Annotator A and Annotator B must be distinct files "
+            f"(both resolved to {resolved_a})"
+        )
+    text_a = (
+        resolved_a.read_text(encoding="utf-8-sig")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .strip()
+    )
+    text_b = (
+        resolved_b.read_text(encoding="utf-8-sig")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .strip()
+    )
+    if sha256(text_a.encode("utf-8")).hexdigest() == sha256(
+        text_b.encode("utf-8")
+    ).hexdigest():
+        raise ValueError(
+            "Annotator A and Annotator B files have identical contents; "
+            "two independent annotator files are required."
+        )
+
+
 def load_relevance_labels(
     path: Path,
     *,
-    expected_item_ids: set[str],
+    expected_item_ids: set[str] | None = None,
+    blinded_key: Mapping[str, Any] | None = None,
 ) -> dict[str, RelevanceLabel]:
     """Load and validate an annotator CSV or JSON label file against ``blinded_key``."""
+    key_items: Mapping[str, Mapping[str, Any]] | None = None
+    if blinded_key is not None:
+        raw_items = blinded_key.get("items")
+        if not isinstance(raw_items, Mapping) or not raw_items:
+            raise ValueError("blinded_key must contain a non-empty 'items' mapping")
+        key_items = raw_items
+        key_item_ids = set(key_items)
+        if expected_item_ids is None:
+            expected_item_ids = key_item_ids
+        elif expected_item_ids != key_item_ids:
+            raise ValueError("expected_item_ids does not match blinded_key items")
+    elif expected_item_ids is None:
+        raise ValueError("Either expected_item_ids or blinded_key must be provided")
+
     suffix = path.suffix.lower()
-    raw_pairs: list[tuple[str, str]] = []
+    raw_records: list[tuple[str, str, str | None, str | None]] = []
 
     if suffix == ".csv":
-        with path.open(encoding="utf-8", newline="") as handle:
+        with path.open(encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
             if not reader.fieldnames or not {"item_id", "relevance_label"} <= set(
                 reader.fieldnames
@@ -463,9 +512,30 @@ def load_relevance_labels(
                 raise ValueError(
                     f"CSV {path} must contain 'item_id' and 'relevance_label' columns"
                 )
-            for row in reader:
-                raw_pairs.append(
-                    (str(row["item_id"]).strip(), str(row["relevance_label"]))
+            has_q_blind = "query_blind_id" in reader.fieldnames
+            has_c_blind = "candidate_blind_id" in reader.fieldnames
+            for row_num, row in enumerate(reader, start=2):
+                if None in row:
+                    raise ValueError(
+                        f"Malformed CSV row {row_num} in {path}: unexpected extra columns"
+                    )
+                if row["item_id"] is None or row["relevance_label"] is None:
+                    raise ValueError(
+                        f"Malformed CSV row {row_num} in {path}: missing required column value"
+                    )
+                q_blind = (
+                    "" if row["query_blind_id"] is None else str(row["query_blind_id"]).strip()
+                ) if has_q_blind else None
+                c_blind = (
+                    "" if row["candidate_blind_id"] is None else str(row["candidate_blind_id"]).strip()
+                ) if has_c_blind else None
+                raw_records.append(
+                    (
+                        str(row["item_id"]).strip(),
+                        str(row["relevance_label"]),
+                        q_blind,
+                        c_blind,
+                    )
                 )
     elif suffix == ".json":
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -485,18 +555,37 @@ def load_relevance_labels(
         for entry in entries:
             if not isinstance(entry, Mapping) or "item_id" not in entry:
                 raise ValueError(f"Invalid label entry in {path}: {entry!r}")
-            label_value = entry.get("relevance_label", entry.get("label"))
-            raw_pairs.append((str(entry["item_id"]).strip(), str(label_value)))
+            if "relevance_label" in entry:
+                label_value = entry["relevance_label"]
+            elif "label" in entry:
+                label_value = entry["label"]
+            else:
+                raise ValueError(f"Missing relevance_label in {path}: {entry!r}")
+            if not isinstance(label_value, str):
+                raise TypeError(
+                    f"Invalid relevance label {label_value!r} in {path}; expected a string"
+                )
+            q_blind = (
+                "" if entry["query_blind_id"] is None else str(entry["query_blind_id"]).strip()
+            ) if "query_blind_id" in entry else None
+            c_blind = (
+                "" if entry["candidate_blind_id"] is None else str(entry["candidate_blind_id"]).strip()
+            ) if "candidate_blind_id" in entry else None
+            raw_records.append(
+                (str(entry["item_id"]).strip(), label_value, q_blind, c_blind)
+            )
     else:
         raise ValueError(f"Unsupported label file format {path.suffix!r} (use .csv or .json)")
 
     labels: dict[str, RelevanceLabel] = {}
-    for item_id, raw_label in raw_pairs:
+    blind_ids_seen: dict[str, tuple[str | None, str | None]] = {}
+    for item_id, raw_label, q_blind, c_blind in raw_records:
         if not item_id:
             raise ValueError(f"Blank item_id in {path}")
         if item_id in labels:
             raise ValueError(f"Duplicate item_id {item_id!r} in {path}")
         labels[item_id] = normalize_relevance_label(raw_label)
+        blind_ids_seen[item_id] = (q_blind, c_blind)
 
     unknown = set(labels) - expected_item_ids
     if unknown:
@@ -508,6 +597,25 @@ def load_relevance_labels(
         raise ValueError(
             f"{path} is missing {len(missing)} item_id(s), e.g. {min(missing)!r}"
         )
+
+    if key_items is not None:
+        for item_id, (q_blind, c_blind) in blind_ids_seen.items():
+            key_entry = key_items[item_id]
+            if q_blind is not None and "query_blind_id" in key_entry:
+                expected_q = str(key_entry["query_blind_id"])
+                if q_blind != expected_q:
+                    raise ValueError(
+                        f"{path} has mismatched query_blind_id for {item_id!r}: "
+                        f"got {q_blind!r}, expected {expected_q!r}"
+                    )
+            if c_blind is not None and "candidate_blind_id" in key_entry:
+                expected_c = str(key_entry["candidate_blind_id"])
+                if c_blind != expected_c:
+                    raise ValueError(
+                        f"{path} has mismatched candidate_blind_id for {item_id!r}: "
+                        f"got {c_blind!r}, expected {expected_c!r}"
+                    )
+
     return labels
 
 
@@ -580,10 +688,30 @@ def compute_relevance_agreement(
 
 
 def _pair_to_item_id(blinded_key: Mapping[str, Any]) -> dict[tuple[str, str], str]:
-    return {
-        (entry["query_post_id"], entry["candidate_post_id"]): item_id
-        for item_id, entry in blinded_key["items"].items()
-    }
+    items = blinded_key.get("items")
+    if not isinstance(items, Mapping):
+        raise TypeError("blinded_key must contain an 'items' mapping")
+    declared_n = blinded_key.get("n_items")
+    if declared_n is not None and declared_n != len(items):
+        raise ValueError(
+            f"blinded_key n_items ({declared_n}) does not match item count ({len(items)})"
+        )
+    lookup: dict[tuple[str, str], str] = {}
+    for item_id, entry in items.items():
+        if (
+            not isinstance(entry, Mapping)
+            or "query_post_id" not in entry
+            or "candidate_post_id" not in entry
+        ):
+            raise ValueError(f"Invalid blinded_key entry for {item_id!r}")
+        pair = (str(entry["query_post_id"]), str(entry["candidate_post_id"]))
+        if pair in lookup:
+            raise ValueError(
+                f"blinded_key contains duplicate pair {pair!r} "
+                f"({lookup[pair]!r} and {item_id!r})"
+            )
+        lookup[pair] = str(item_id)
+    return lookup
 
 
 def compute_precision_at_k(
@@ -802,6 +930,8 @@ def recommend_disagreement_threshold(
         if thresholds is not None
         else [round(0.10 + 0.05 * step, 2) for step in range(18)]
     )
+    if not grid:
+        raise ValueError("thresholds must not be empty")
     sweep = [_binary_classification_metrics(scores, positives, t) for t in grid]
     best = max(sweep, key=lambda item: (item["youden_j"], item["f1"], -item["fpr"]))
     return {
@@ -861,6 +991,8 @@ def recommend_rerank_retry_threshold(
         if thresholds is not None
         else [round(0.10 + 0.05 * step, 2) for step in range(17)]
     )
+    if not grid:
+        raise ValueError("thresholds must not be empty")
     sweep: list[dict[str, Any]] = []
     for threshold in grid:
         metrics = _binary_classification_metrics(pair_scores, pair_positives, threshold)
@@ -901,8 +1033,9 @@ def evaluate_retry_workflow(
     embedder: Embedder | None = None,
     embed_query: Callable[[str], Sequence[float]] | None = None,
     cap_text: Callable[[str], str] | None = None,
-    comments_per_case: int = DEFAULT_COMMENTS_PER_CASE,
-    comment_word_limit: int = DEFAULT_COMMENT_WORD_LIMIT,
+    config: RetrievalConfig | None = None,
+    comments_per_case: int | None = None,
+    comment_word_limit: int | None = None,
     query_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Validate candidate ``rerank_retry_threshold`` values on the full retry workflow.
@@ -910,8 +1043,9 @@ def evaluate_retry_workflow(
     Unlike :func:`recommend_rerank_retry_threshold` (which only sweeps single-pass
     initial reranker scores), this helper runs :func:`retrieve_similar_cases`
     without retry and with retry enabled at each candidate threshold so actual
-    post-retry score, confidence, evidence-set, and non-degradation behavior are
-    measured end to end. Output contains IDs and metrics only (no raw story text).
+    post-retry score, confidence, tie-selection, evidence-set, and non-degradation
+    behavior are measured end to end. Output contains IDs and metrics only (no
+    raw story text).
     """
     if not requests:
         raise ValueError("requests must not be empty")
@@ -920,8 +1054,10 @@ def evaluate_retry_workflow(
 
     clean_thresholds: list[float] = []
     for raw_t in thresholds:
+        if isinstance(raw_t, bool):
+            raise TypeError(f"Threshold must be a float in [0.0, 1.0], got {raw_t!r}")
         t = float(raw_t)
-        if not 0.0 <= t <= 1.0:
+        if not math.isfinite(t) or not 0.0 <= t <= 1.0:
             raise ValueError(f"Threshold must be in [0.0, 1.0], got {t}")
         clean_thresholds.append(t)
 
@@ -934,10 +1070,20 @@ def evaluate_retry_workflow(
     else:
         resolved_ids = [f"Q-{idx:03d}" for idx in range(1, len(requests) + 1)]
 
+    active_config = config if config is not None else RetrievalConfig.from_yaml()
+    resolved_comments_per_case = (
+        active_config.comments_per_case
+        if comments_per_case is None
+        else comments_per_case
+    )
+    resolved_comment_word_limit = (
+        active_config.comment_word_limit
+        if comment_word_limit is None
+        else comment_word_limit
+    )
+
     validated_requests: list[RetrieveSimilarCasesInput] = [
-        req
-        if isinstance(req, RetrieveSimilarCasesInput)
-        else RetrieveSimilarCasesInput.model_validate(req)
+        _validate_input(req, default_parameters=active_config.to_parameters())
         for req in requests
     ]
 
@@ -955,7 +1101,7 @@ def evaluate_retry_workflow(
             update={"relationship": None, "trigger": None, "actions": []}
         )
         baselines.append(
-            retrieve_similar_cases(
+            _execute_retrieval(
                 baseline_req,
                 index=index,
                 get_case=get_case,
@@ -963,9 +1109,10 @@ def evaluate_retry_workflow(
                 embedder=embedder,
                 embed_query=embed_query,
                 cap_text=cap_text,
-                comments_per_case=comments_per_case,
-                comment_word_limit=comment_word_limit,
-            )
+                config=active_config,
+                comments_per_case=resolved_comments_per_case,
+                comment_word_limit=resolved_comment_word_limit,
+            ).output
         )
 
     n_queries = len(validated_requests)
@@ -976,6 +1123,7 @@ def evaluate_retry_workflow(
         per_query: list[dict[str, Any]] = []
         triggered_count = 0
         improved_count = 0
+        tied_selected_count = 0
         kept_initial_count = 0
         degraded_count = 0
         evidence_changed_count = 0
@@ -997,7 +1145,7 @@ def evaluate_retry_workflow(
                     )
                 }
             )
-            out = retrieve_similar_cases(
+            trace = _execute_retrieval(
                 retry_req,
                 index=index,
                 get_case=get_case,
@@ -1005,9 +1153,11 @@ def evaluate_retry_workflow(
                 embedder=embedder,
                 embed_query=embed_query,
                 cap_text=cap_text,
-                comments_per_case=comments_per_case,
-                comment_word_limit=comment_word_limit,
+                config=active_config,
+                comments_per_case=resolved_comments_per_case,
+                comment_word_limit=resolved_comment_word_limit,
             )
+            out = trace.output
 
             before_rank = (
                 len(base.retrieved_cases) > 0,
@@ -1020,7 +1170,12 @@ def evaluate_retry_workflow(
                 out.retrieval_confidence,
             )
             triggered = out.retry_performed
-            improved = triggered and after_rank > before_rank
+            selected_attempt = trace.selected_attempt
+            improved = triggered and selected_attempt == "retry" and after_rank > before_rank
+            tied_selected = (
+                triggered and selected_attempt == "retry" and after_rank == before_rank
+            )
+            kept_initial = triggered and selected_attempt == "initial"
             degraded = after_rank < before_rank
             evidence_changed = triggered and (
                 [c.post_id for c in out.retrieved_cases]
@@ -1040,6 +1195,8 @@ def evaluate_retry_workflow(
                 conf_delta_triggered.append(conf_delta)
                 if improved:
                     improved_count += 1
+                elif tied_selected:
+                    tied_selected_count += 1
                 else:
                     kept_initial_count += 1
                 if evidence_changed:
@@ -1052,7 +1209,10 @@ def evaluate_retry_workflow(
                     "query_id": qid,
                     "has_structured_retry_query": usable,
                     "retry_performed": triggered,
+                    "selected_attempt": selected_attempt,
                     "improved": improved,
+                    "tied_selected": tied_selected,
+                    "kept_initial": kept_initial,
                     "degraded": degraded,
                     "evidence_changed": evidence_changed,
                     "best_score_before": base.best_reranker_score,
@@ -1080,6 +1240,7 @@ def evaluate_retry_workflow(
                 "retry_improved_rate_among_triggered": (
                     improved_count / triggered_count if triggered_count else None
                 ),
+                "retry_tied_selected_count": tied_selected_count,
                 "retry_kept_initial_count": kept_initial_count,
                 "degraded_count": degraded_count,
                 "evidence_changed_count": evidence_changed_count,
@@ -1110,6 +1271,218 @@ def evaluate_retry_workflow(
     }
 
 
+def validate_stage1_inputs(
+    per_config_rows: Sequence[Mapping[str, Any]],
+    blinded_key: Mapping[str, Any],
+    labels_a: Mapping[str, RelevanceLabel],
+    labels_b: Mapping[str, RelevanceLabel],
+    *,
+    adjudicated_labels: Mapping[str, RelevanceLabel] | None = None,
+    configs_metadata: Sequence[Mapping[str, Any]] | None = None,
+    expected_sample_size: int | None = None,
+    expected_label_counts: Mapping[str, int] | None = None,
+    run_report: Mapping[str, Any] | None = None,
+) -> dict[str, list[Mapping[str, Any]]]:
+    """Verify completeness and cross-file integrity of Stage 1 scoring inputs."""
+    if not per_config_rows:
+        raise ValueError("per_config_results is empty; cannot score incomplete evaluation")
+
+    pair_lookup = _pair_to_item_id(blinded_key)
+    key_items = blinded_key["items"]
+    if not key_items:
+        raise ValueError("blinded_key contains zero items")
+
+    expected_item_ids = set(key_items)
+    if set(labels_a) != expected_item_ids:
+        raise ValueError("Annotator A labels do not match blinded_key item IDs")
+    if set(labels_b) != expected_item_ids:
+        raise ValueError("Annotator B labels do not match blinded_key item IDs")
+    if adjudicated_labels is not None and set(adjudicated_labels) != expected_item_ids:
+        raise ValueError("Adjudicated labels do not match blinded_key item IDs")
+
+    required_row_fields = {
+        "config_name",
+        "query_post_id",
+        "query_consensus_label",
+        "best_reranker_score",
+        "retrieved_cases",
+    }
+
+    by_config: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    seen_config_queries: set[tuple[str, str]] = set()
+    query_labels: dict[str, str] = {}
+    observed_pairs: set[tuple[str, str]] = set()
+    observed_ranks: dict[tuple[str, str], dict[str, int]] = defaultdict(dict)
+
+    for row_index, row in enumerate(per_config_rows):
+        if not isinstance(row, Mapping):
+            raise TypeError(f"per_config_results row {row_index} must be a JSON object")
+        missing_fields = required_row_fields - set(row)
+        if missing_fields:
+            raise ValueError(
+                f"per_config_results row {row_index} is missing required field(s): "
+                f"{sorted(missing_fields)}"
+            )
+        config_name = str(row["config_name"]).strip()
+        query_id = str(row["query_post_id"]).strip()
+        if not config_name or not query_id:
+            raise ValueError(
+                f"per_config_results row {row_index} has blank config_name or query_post_id"
+            )
+        cq_key = (config_name, query_id)
+        if cq_key in seen_config_queries:
+            raise ValueError(
+                f"Duplicate per_config_results row for config {config_name!r}, "
+                f"query {query_id!r}"
+            )
+        seen_config_queries.add(cq_key)
+
+        label = str(row["query_consensus_label"])
+        previous_label = query_labels.get(query_id)
+        if previous_label is not None and previous_label != label:
+            raise ValueError(
+                f"Inconsistent query_consensus_label for {query_id!r}: "
+                f"{previous_label!r} vs {label!r}"
+            )
+        query_labels[query_id] = label
+
+        cases = row["retrieved_cases"]
+        if not isinstance(cases, list):
+            raise TypeError(
+                f"retrieved_cases must be a list for config {config_name!r}, "
+                f"query {query_id!r}"
+            )
+        seen_candidates: set[str] = set()
+        for rank, case in enumerate(cases, start=1):
+            if (
+                not isinstance(case, Mapping)
+                or "post_id" not in case
+                or "reranker_score" not in case
+            ):
+                raise ValueError(
+                    f"Invalid retrieved_cases entry for config {config_name!r}, "
+                    f"query {query_id!r}"
+                )
+            cand_id = str(case["post_id"])
+            if cand_id in seen_candidates:
+                raise ValueError(
+                    f"Duplicate candidate {cand_id!r} in retrieved_cases for "
+                    f"config {config_name!r}, query {query_id!r}"
+                )
+            seen_candidates.add(cand_id)
+            pair = (query_id, cand_id)
+            observed_pairs.add(pair)
+            observed_ranks[pair][config_name] = rank
+
+        by_config[config_name].append(row)
+
+    if configs_metadata is not None:
+        if not configs_metadata:
+            raise ValueError("candidate_configs metadata must not be empty")
+        expected_configs = [str(cfg["name"]) for cfg in configs_metadata]
+        if len(expected_configs) != len(set(expected_configs)):
+            raise ValueError("candidate_configs metadata contains duplicate config names")
+        expected_config_set = set(expected_configs)
+        actual_config_set = set(by_config)
+        missing_configs = expected_config_set - actual_config_set
+        if missing_configs:
+            raise ValueError(
+                f"Incomplete per_config_results: missing config(s) {sorted(missing_configs)}"
+            )
+        unexpected_configs = actual_config_set - expected_config_set
+        if unexpected_configs:
+            raise ValueError(
+                f"Mismatched per_config_results: unexpected config(s) {sorted(unexpected_configs)}"
+            )
+
+    sorted_configs = sorted(by_config)
+    canonical_queries = {str(row["query_post_id"]) for row in by_config[sorted_configs[0]]}
+    for config_name in sorted_configs[1:]:
+        config_queries = {str(row["query_post_id"]) for row in by_config[config_name]}
+        if config_queries != canonical_queries:
+            raise ValueError(
+                f"Incomplete or mismatched per_config_results: config {config_name!r} "
+                f"has {len(config_queries)} queries vs {len(canonical_queries)} in "
+                f"{sorted_configs[0]!r}"
+            )
+
+    if expected_sample_size is not None:
+        if type(expected_sample_size) is not int or expected_sample_size < 1:
+            raise ValueError("expected_sample_size must be a positive integer")
+        if len(canonical_queries) != expected_sample_size:
+            raise ValueError(
+                f"Incomplete per_config_results: found {len(canonical_queries)} unique "
+                f"queries per config, expected sample_size={expected_sample_size}"
+            )
+
+    if expected_label_counts is not None:
+        declared_nonzero = {
+            str(label): int(count)
+            for label, count in expected_label_counts.items()
+            if int(count) != 0
+        }
+        if any(count < 0 for count in declared_nonzero.values()):
+            raise ValueError("sample_label_counts cannot contain negative values")
+        actual_counts = dict(Counter(query_labels.values()))
+        if declared_nonzero != actual_counts:
+            raise ValueError(
+                "sample_label_counts does not match per_config_results queries: "
+                f"expected {declared_nonzero}, got {actual_counts}"
+            )
+
+    key_pairs = set(pair_lookup)
+    missing_from_key = observed_pairs - key_pairs
+    if missing_from_key:
+        sample_pair = min(missing_from_key)
+        raise ValueError(
+            f"per_config_results contains {len(missing_from_key)} pair(s) missing from "
+            f"blinded_key, e.g. {sample_pair!r}"
+        )
+    missing_from_rows = key_pairs - observed_pairs
+    if missing_from_rows:
+        sample_pair = min(missing_from_rows)
+        raise ValueError(
+            f"blinded_key contains {len(missing_from_rows)} pair(s) absent from "
+            f"per_config_results (incomplete results or mismatched key), e.g. {sample_pair!r}"
+        )
+
+    for item_id, entry in key_items.items():
+        if "config_ranks" in entry:
+            pair = (str(entry["query_post_id"]), str(entry["candidate_post_id"]))
+            expected_ranks = {
+                str(cfg_name): int(rank)
+                for cfg_name, rank in entry["config_ranks"].items()
+            }
+            if expected_ranks != observed_ranks[pair]:
+                raise ValueError(
+                    f"blinded_key config_ranks mismatch for {item_id!r}: "
+                    f"key has {expected_ranks}, per_config_results has {observed_ranks[pair]}"
+                )
+
+    if run_report is not None:
+        if run_report.get("golden_data_used") is not False:
+            raise ValueError(
+                "Refusing Stage 1 scoring: stage1_run_report.json must record "
+                "golden_data_used=False"
+            )
+        ws_summary = run_report.get("blinded_worksheet_summary")
+        if isinstance(ws_summary, Mapping):
+            ws_pairs = ws_summary.get("n_unique_pairs")
+            if ws_pairs is not None and int(ws_pairs) != len(key_items):
+                raise ValueError(
+                    f"Mismatched blinded_key: stage1_run_report.json expects "
+                    f"{ws_pairs} unique pairs, blinded_key has {len(key_items)}"
+                )
+            ws_queries = ws_summary.get("n_queries")
+            if ws_queries is not None and int(ws_queries) != len(canonical_queries):
+                raise ValueError(
+                    f"Incomplete per_config_results: stage1_run_report.json expects "
+                    f"{ws_queries} queries, found {len(canonical_queries)}"
+                )
+
+    return by_config
+
+
 def score_stage1_evaluation(
     per_config_rows: Sequence[Mapping[str, Any]],
     blinded_key: Mapping[str, Any],
@@ -1118,29 +1491,39 @@ def score_stage1_evaluation(
     *,
     adjudicated_labels: Mapping[str, RelevanceLabel] | None = None,
     configs_metadata: Sequence[Mapping[str, Any]] | None = None,
+    expected_sample_size: int | None = None,
+    expected_label_counts: Mapping[str, int] | None = None,
+    run_report: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute the full Stage 1 evaluation report across all candidate configs."""
+    by_config = validate_stage1_inputs(
+        per_config_rows,
+        blinded_key,
+        labels_a,
+        labels_b,
+        adjudicated_labels=adjudicated_labels,
+        configs_metadata=configs_metadata,
+        expected_sample_size=expected_sample_size,
+        expected_label_counts=expected_label_counts,
+        run_report=run_report,
+    )
     agreement = compute_relevance_agreement(labels_a, labels_b)
-
-    by_config: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
-    for row in per_config_rows:
-        by_config[str(row["config_name"])].append(row)
 
     evidence_k_by_config: dict[str, int] = {}
     if configs_metadata:
         for cfg in configs_metadata:
             evidence_k_by_config[str(cfg["name"])] = int(cfg.get("evidence_top_k", 5))
 
-    # Conservative consensus label map when adjudicated labels are not supplied.
-    consensus_labels: dict[str, RelevanceLabel] = {}
-    for item_id in sorted(labels_a):
-        a, b = labels_a[item_id], labels_b[item_id]
-        if a == b:
-            consensus_labels[item_id] = a
-        elif "not_relevant" in (a, b):
-            consensus_labels[item_id] = "partially_relevant"
-        else:
-            consensus_labels[item_id] = "partially_relevant"
+    # Pair midpoint label map when adjudicated labels are not supplied:
+    # exact agreements keep their label; any disagreement maps to partially_relevant.
+    consensus_labels: dict[str, RelevanceLabel] = {
+        item_id: (
+            labels_a[item_id]
+            if labels_a[item_id] == labels_b[item_id]
+            else "partially_relevant"
+        )
+        for item_id in sorted(labels_a)
+    }
 
     threshold_label_source = (
         "adjudicated" if adjudicated_labels is not None else "pair_midpoint_consensus"
