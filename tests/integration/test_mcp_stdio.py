@@ -14,6 +14,11 @@ from mcp.types import INVALID_PARAMS, CallToolResult, Request
 from asshole_ai_detector.mcp import client as smoke_client
 from asshole_ai_detector.mcp.client import server_parameters, smoke_test
 
+# Starting Python and importing the SDK can take several seconds on Windows
+# (antivirus, OneDrive folders), so session setup gets a generous timeout.
+# Tests that check a timeout set their own short value.
+STARTUP_TIMEOUT = 30
+
 pytestmark = pytest.mark.anyio
 
 
@@ -52,7 +57,7 @@ async def test_repeated_smoke_and_clean_shutdown(children):
 
 async def test_default_discovery_and_invalid_inputs_over_stdio(children):
     async with Client(
-        server_parameters(), mode="legacy", read_timeout_seconds=3
+        server_parameters(), mode="legacy", read_timeout_seconds=STARTUP_TIMEOUT
     ) as client:
         assert len((await client.list_tools()).tools) == 6
         for arguments in (
@@ -72,7 +77,7 @@ async def test_default_discovery_and_invalid_inputs_over_stdio(children):
 @pytest.mark.parametrize("arguments", [[], "malformed", 123])
 async def test_malformed_argument_envelope(arguments, children):
     async with Client(
-        server_parameters(), mode="legacy", read_timeout_seconds=3
+        server_parameters(), mode="legacy", read_timeout_seconds=STARTUP_TIMEOUT
     ) as client:
         # Generic SDK Request deliberately bypasses the *client* typed call builder
         # to verify that the server rejects an invalid tools/call envelope.
@@ -128,7 +133,7 @@ async def test_initialization_timeout_cleans_up_child(children):
 
 async def test_child_termination_during_session(children):
     async with Client(
-        server_parameters(), mode="legacy", read_timeout_seconds=1
+        server_parameters(), mode="legacy", read_timeout_seconds=STARTUP_TIMEOUT
     ) as client:
         await client.list_tools()
         children[0].kill()
@@ -136,8 +141,11 @@ async def test_child_termination_during_session(children):
         with pytest.raises(
             (MCPError, anyio.BrokenResourceError, anyio.ClosedResourceError)
         ):
+            # Only the call after the kill needs a short timeout.
             await client.call_tool(
-                "classify_verdict", {"neutralized_scenario": "Synthetic"}
+                "classify_verdict",
+                {"neutralized_scenario": "Synthetic"},
+                read_timeout_seconds=1,
             )
 
 

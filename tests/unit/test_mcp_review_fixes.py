@@ -249,11 +249,13 @@ async def test_debug_logging_of_a_real_session_has_no_scenario_text(restore_logg
 
 async def test_call_that_expires_while_queued_never_executes():
     started = []
+    first_running = threading.Event()
     release = threading.Event()
 
     def call(request):
         started.append(request.neutralized_scenario)
         if request.neutralized_scenario == "first":
+            first_running.set()
             release.wait(5)
         return tools.ClassifyVerdictOutput.model_validate(
             {
@@ -270,17 +272,18 @@ async def test_call_that_expires_while_queued_never_executes():
             }
         )
 
-    backend = BlockingBackend("classify_verdict", lambda: (call, None), timeout=0.3)
+    backend = BlockingBackend("classify_verdict", lambda: (call, None), timeout=0.5)
     first = asyncio.create_task(
         backend(tools.ClassifyVerdictInput(neutralized_scenario="first"))
     )
-    await asyncio.sleep(0.05)
+    # Wait until "first" holds the backend (no fixed sleep: thread start-up varies).
+    assert await asyncio.to_thread(first_running.wait, 5)
     with pytest.raises(ServiceTimeout):
         await backend(tools.ClassifyVerdictInput(neutralized_scenario="queued"))
     with pytest.raises(ServiceTimeout):
         await first
     release.set()
-    await asyncio.sleep(0.3)  # give an (incorrectly) queued call time to run
+    await asyncio.sleep(0.5)  # give an (incorrectly) queued call time to run
     assert started == ["first"]
     # The backend keeps working afterwards.
     await backend(tools.ClassifyVerdictInput(neutralized_scenario="later"))

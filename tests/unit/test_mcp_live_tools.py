@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import urllib.error
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -286,7 +287,9 @@ def test_local_classifier_requires_a_calibrated_checkpoint(monkeypatch):
         call(tools.ClassifyVerdictInput(neutralized_scenario="x"))
         == classifier_output()
     )
-    assert seen == {"path": "ckpt/best", "device": "cpu", "require_calibrated": True}
+    # Compare as paths: Windows writes the separator as a backslash.
+    assert Path(seen.pop("path")) == Path("ckpt/best")
+    assert seen == {"device": "cpu", "require_calibrated": True}
 
 
 def test_remote_adapter_sends_authenticated_requests(monkeypatch):
