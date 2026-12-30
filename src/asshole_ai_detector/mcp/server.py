@@ -13,6 +13,8 @@ import math
 import sys
 import time
 import uuid
+from pathlib import Path
+from typing import Any
 
 from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
@@ -28,21 +30,23 @@ from mcp.types import (
 )
 from pydantic import ValidationError
 
+from asshole_ai_detector.schemas import tools
+
 from .backends import (
     BlockingBackend,
     configured_retrieval_parameters,
     current_request_id,
     local_classifier_loader,
     local_retrieval_loader,
+    normalize_device,
     remote_loader,
-    retrieval_preparer,
+    retrieval_input_resolver,
 )
 from .contracts import LIVE_TOOLS, PRODUCTION_BY_NAME, PRODUCTION_TOOLS, WEEK11_TOOLS
 from .demo import DEMO_TOOL, echo
 from .services import (
     UNAVAILABLE_MESSAGES,
     BackendError,
-    InvalidRequest,
     ServiceRegistry,
     ServiceTimeout,
     ServiceUnavailable,
@@ -171,8 +175,10 @@ def create_server(
         status = "ok"
         try:
             try:
-                request = contract.input_model.model_validate(
-                    {} if params.arguments is None else params.arguments
+                # Bound tools may first fill unset fields from server settings
+                # (retrieval parameters); then the shared contract validates.
+                request = registry.validate_input(
+                    contract, {} if params.arguments is None else params.arguments
                 )
             except ValidationError:
                 # Do not expose Pydantic's input_value, custom messages or locations:
@@ -191,13 +197,6 @@ def create_server(
                     meta={"request_id": request_id},
                     content=[TextContent(type="text", text=json.dumps(data))],
                     structured_content=data,
-                )
-            except InvalidRequest:
-                status = "invalid_input"
-                return tool_error(
-                    status,
-                    "Arguments do not satisfy the tool input contract.",
-                    request_id,
                 )
             except ServiceUnavailable as error:
                 status = "service_unavailable"
@@ -242,14 +241,46 @@ def create_server(
     )
 
 
-def _rag_config(path: str | None) -> dict:
+def load_config(path: str | None) -> dict[str, Any]:
+    """Read ``--config`` (or configs/default.yaml); any problem is a ValueError.
+
+    ValueError is a configuration error: ``main`` reports it and exits with 2.
+    """
     import yaml
 
     from asshole_ai_detector.rag.embeddings import DEFAULT_CONFIG_PATH
 
-    config_path = path if path is not None else DEFAULT_CONFIG_PATH
-    with open(config_path, encoding="utf-8") as file:
-        return yaml.safe_load(file)["rag"]
+    config_path = Path(path) if path is not None else DEFAULT_CONFIG_PATH
+    try:
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except OSError as error:
+        raise ValueError(
+            f"Cannot read config file {config_path} ({type(error).__name__})"
+        ) from None
+    except yaml.YAMLError:
+        raise ValueError(f"Config file {config_path} is not valid YAML") from None
+    if not isinstance(config, dict):
+        raise ValueError(f"Config file {config_path} must contain a YAML mapping")  # noqa: TRY004 -- config error (exit 2)
+    return config
+
+
+def configured_retrieval(path: str | None) -> tools.RetrievalParameters:
+    """Retrieval defaults from the config's ``rag`` section, validated at startup."""
+    rag = load_config(path).get("rag")
+    if not isinstance(rag, dict):
+        raise ValueError("The config needs a 'rag' section")  # noqa: TRY004 -- config error (exit 2)
+    try:
+        return configured_retrieval_parameters(rag)
+    except KeyError as error:
+        raise ValueError(
+            f"The config 'rag' section is missing {error.args[0]}"
+        ) from None
+    except ValidationError:
+        raise ValueError(
+            "The config 'rag' retrieval settings are invalid "
+            "(positive integers with dense_top_k >= rerank_top_k >= evidence_cases, "
+            "rerank_retry_threshold in [0, 1])"
+        ) from None
 
 
 def build_backends(args: argparse.Namespace) -> dict[str, BlockingBackend]:
@@ -267,8 +298,12 @@ def build_backends(args: argparse.Namespace) -> dict[str, BlockingBackend]:
         raise ValueError("--prepared-dir and --index-root are needed together")
     if args.semantic_audit and not args.prepared_dir:
         raise ValueError("--semantic-audit applies to a local index")
+    if args.config is not None:
+        load_config(args.config)  # fail at startup, not when a backend loads
     if args.classifier_checkpoint:
-        loader = local_classifier_loader(args.classifier_checkpoint, device=args.device)
+        loader = local_classifier_loader(
+            args.classifier_checkpoint, device=args.device, config_path=args.config
+        )
     elif args.classifier_remote:
         loader = remote_loader(
             args.classifier_remote,
@@ -304,12 +339,11 @@ def build_backends(args: argparse.Namespace) -> dict[str, BlockingBackend]:
     if loader is not None:
         # Unset retrieval parameters take the configured values, for local and
         # remote backends alike (never the schema defaults).
-        configured = configured_retrieval_parameters(_rag_config(args.config))
         backends["retrieve_similar_cases"] = BlockingBackend(
             "retrieve_similar_cases",
             loader,
             timeout=args.tool_timeout,
-            prepare=retrieval_preparer(configured),
+            resolve_input=retrieval_input_resolver(configured_retrieval(args.config)),
         )
     return backends
 
@@ -319,7 +353,9 @@ def registry_for(backends: dict[str, BlockingBackend]) -> ServiceRegistry:
     for name, backend in backends.items():
         if name not in LIVE_TOOLS:
             raise ValueError(f"{name} cannot be bound in MCP-02")
-        registry.bind(PRODUCTION_BY_NAME[name], backend)
+        registry.bind(
+            PRODUCTION_BY_NAME[name], backend, resolve_input=backend.resolve_input
+        )
     return registry
 
 
@@ -329,6 +365,13 @@ async def serve(*, demo: bool = False, services: ServiceRegistry | None = None) 
         await server.run(
             read_stream, write_stream, server.create_initialization_options()
         )
+
+
+def _device(value: str) -> str | None:
+    try:
+        return normalize_device(value)  # auto -> None for every loader
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -358,7 +401,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--config", help="Configuration YAML (default configs/default.yaml)"
     )
     parser.add_argument(
-        "--device", help="cuda, cpu or auto (default: cuda if available)"
+        "--device",
+        type=_device,
+        default=None,
+        help="auto (default: cuda if available), cpu, cuda or cuda:N",
     )
     parser.add_argument(
         "--remote-token-env",
@@ -389,8 +435,8 @@ def main() -> int:
     try:
         backends = build_backends(args)
         services = registry_for(backends)
-    except (ValueError, OSError, KeyError) as error:
-        # Configuration messages contain option names only, never secrets.
+    except ValueError as error:
+        # Configuration messages name options or files, never secret values.
         print(f"MCP server configuration error: {error}", file=sys.stderr)
         return 2
     for backend in backends.values():

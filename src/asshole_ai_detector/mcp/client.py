@@ -10,18 +10,20 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from types import TracebackType
-from typing import Any, Self
+from typing import Annotated, Any, Self
 
 from mcp import Client, StdioServerParameters
 from mcp.shared.exceptions import MCPError
 from mcp.types import REQUEST_TIMEOUT
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from asshole_ai_detector.schemas.tools import (
     ClassifyVerdictInput,
     ClassifyVerdictOutput,
+    RetrievalParameters,
     RetrieveSimilarCasesInput,
     RetrieveSimilarCasesOutput,
 )
@@ -80,13 +82,97 @@ class ToolCallError(RuntimeError):
         self.request_id = request_id
 
 
+@contextmanager
+def _translated_errors() -> Iterator[None]:
+    """Turn MCP/transport failures inside the block into ``ToolCallError``.
+
+    Cancellation and other BaseExceptions propagate unchanged.
+    """
+    try:
+        yield
+    except ToolCallError:
+        raise
+    except MCPError as error:
+        if error.code == REQUEST_TIMEOUT:
+            raise ToolCallError(
+                "client_timeout", "No response within the timeout."
+            ) from None
+        raise ToolCallError("protocol_error", "The MCP request failed.") from None
+    except Exception:  # noqa: BLE001 -- e.g. the server process exited
+        raise ToolCallError(
+            "connection_error", "The MCP server connection failed."
+        ) from None
+
+
+def _invalid_input() -> ToolCallError:
+    # Like the server, never echo the input back in the error.
+    return ToolCallError(
+        "invalid_input", "Arguments do not satisfy the tool input contract."
+    )
+
+
+# One validator per RetrievalParameters field, with its constraints (e.g. >= 1).
+_PARAMETER_FIELDS = {
+    name: TypeAdapter(
+        Annotated[info.annotation, *info.metadata] if info.metadata else info.annotation
+    )
+    for name, info in RetrievalParameters.model_fields.items()
+}
+
+
+def _retrieval_payload(
+    request: RetrieveSimilarCasesInput | Mapping[str, Any] | str,
+) -> dict[str, Any]:
+    """Validate a retrieval request and keep only the fields the caller set.
+
+    Unset parameters are left to the server, which fills them from its config
+    before checking ``dense >= rerank >= evidence``. So a partial override is
+    checked field by field here (type and range), and the order check runs
+    here only when all four parameters are given.
+    """
+    if isinstance(request, str):
+        request = {"neutralized_scenario": request}
+    elif isinstance(request, RetrieveSimilarCasesInput):
+        request = request.model_dump(exclude_unset=True)
+    if not isinstance(request, Mapping):
+        raise _invalid_input()
+    other = {key: value for key, value in request.items() if key != "parameters"}
+    try:
+        payload = RetrieveSimilarCasesInput.model_validate(other).model_dump(
+            mode="json", exclude_unset=True
+        )
+    except ValidationError:
+        raise _invalid_input() from None
+    if "parameters" not in request:
+        return payload
+    parameters = request["parameters"]
+    if isinstance(parameters, RetrievalParameters):
+        parameters = parameters.model_dump(exclude_unset=True)
+    if not isinstance(parameters, Mapping) or not set(parameters) <= set(
+        _PARAMETER_FIELDS
+    ):
+        raise _invalid_input()
+    try:
+        checked = {
+            name: _PARAMETER_FIELDS[name].validate_python(value)
+            for name, value in parameters.items()
+        }
+        if len(checked) == len(_PARAMETER_FIELDS):
+            RetrievalParameters.model_validate(checked)
+    except ValidationError:
+        raise _invalid_input() from None
+    payload["parameters"] = checked
+    return payload
+
+
 class LiveToolsClient:
     """Typed helpers for ``classify_verdict`` and ``retrieve_similar_cases`` over stdio.
 
     Use as ``async with LiveToolsClient(server_parameters(server_args=[...])) as tools:``.
     Inputs are validated before sending and outputs are validated against the
-    shared contracts, so callers only ever get contract models or a
-    ``ToolCallError``.
+    shared contracts. Every failure, including connection problems and errors
+    raised inside the ``async with`` block, reaches the caller as a plain
+    ``ToolCallError`` (never wrapped in an ExceptionGroup).
     """
 
     def __init__(
@@ -96,7 +182,7 @@ class LiveToolsClient:
         timeout: float = 120.0,
         connect_timeout: float = 30.0,
     ) -> None:
-        if timeout <= 0 or connect_timeout <= 0:
+        if not (timeout > 0 and connect_timeout > 0):
             raise ValueError("Timeouts must be positive")
         self.timeout = timeout
         self._client = Client(
@@ -117,12 +203,34 @@ class LiveToolsClient:
         exc_type: type[BaseException] | None,
         exc: BaseException | None,
         traceback: TracebackType | None,
-    ) -> None:
-        await self._client.__aexit__(exc_type, exc, traceback)
+    ) -> bool | None:
+        try:
+            return await self._client.__aexit__(exc_type, exc, traceback)
+        except BaseExceptionGroup as group:
+            # The SDK's task groups wrap the block's own exception (for example
+            # a ToolCallError) in nested ExceptionGroups. Returning a false value
+            # re-raises that original exception unchanged.
+            if (
+                exc is not None
+                and group.subgroup(lambda error: error is exc) is not None
+            ):
+                return None
+            if isinstance(group, ExceptionGroup):
+                raise ToolCallError(
+                    "connection_error", "The MCP session did not close cleanly."
+                ) from None
+            raise  # cancellation and other BaseExceptions
+        except Exception:  # noqa: BLE001 -- the block's own exception stays primary
+            if exc is not None:
+                return None
+            raise ToolCallError(
+                "connection_error", "The MCP session did not close cleanly."
+            ) from None
 
     async def available_tools(self) -> dict[str, bool]:
         """Every discovered tool and whether the server advertises it as bound."""
-        tools = (await self._client.list_tools()).tools
+        with _translated_errors():
+            tools = (await self._client.list_tools()).tools
         return {
             tool.name: (tool.description or "").endswith("Implementation bound.")
             for tool in tools
@@ -131,54 +239,38 @@ class LiveToolsClient:
     async def classify_verdict(
         self, neutralized_scenario: str
     ) -> ClassifyVerdictOutput:
-        request = self._validated(
-            ClassifyVerdictInput, {"neutralized_scenario": neutralized_scenario}
+        try:
+            request = ClassifyVerdictInput.model_validate(
+                {"neutralized_scenario": neutralized_scenario}
+            )
+        except ValidationError:
+            raise _invalid_input() from None
+        return await self._call(
+            "classify_verdict", request.model_dump(mode="json"), ClassifyVerdictOutput
         )
-        return await self._call("classify_verdict", request, ClassifyVerdictOutput)
 
     async def retrieve_similar_cases(
         self, request: RetrieveSimilarCasesInput | Mapping[str, Any] | str
     ) -> RetrieveSimilarCasesOutput:
-        if isinstance(request, str):
-            request = {"neutralized_scenario": request}
-        elif isinstance(request, RetrieveSimilarCasesInput):
-            # Only the fields the caller set: unset parameters must take the
-            # server's configured values, not the schema defaults.
-            request = request.model_dump(exclude_unset=True)
-        validated = self._validated(RetrieveSimilarCasesInput, request)
+        """Retrieve evidence; unset ``parameters`` take the server's configured values.
+
+        For a partial override such as ``{"dense_top_k": 12}`` pass a mapping:
+        a ``RetrievalParameters`` object checks the order against the schema
+        defaults (30/15/5) when it is created.
+        """
         return await self._call(
-            "retrieve_similar_cases", validated, RetrieveSimilarCasesOutput
+            "retrieve_similar_cases",
+            _retrieval_payload(request),
+            RetrieveSimilarCasesOutput,
         )
 
-    @staticmethod
-    def _validated[M: BaseModel](model: type[M], data: Mapping[str, Any]) -> M:
-        try:
-            return model.model_validate(data)
-        except ValidationError:
-            # Like the server, never echo the input back in the error.
-            raise ToolCallError(
-                "invalid_input", "Arguments do not satisfy the tool input contract."
-            ) from None
-
     async def _call[M: BaseModel](
-        self, name: str, request: BaseModel, output_model: type[M]
+        self, name: str, arguments: dict[str, Any], output_model: type[M]
     ) -> M:
-        try:
+        with _translated_errors():
             result = await self._client.call_tool(
-                name,
-                request.model_dump(mode="json", exclude_unset=True),
-                read_timeout_seconds=self.timeout,
+                name, arguments, read_timeout_seconds=self.timeout
             )
-        except MCPError as error:
-            if error.code == REQUEST_TIMEOUT:
-                raise ToolCallError(
-                    "client_timeout", "No response within the timeout."
-                ) from None
-            raise ToolCallError("protocol_error", "The MCP request failed.") from None
-        except Exception:  # noqa: BLE001 -- e.g. the server process exited
-            raise ToolCallError(
-                "connection_error", "The MCP server connection failed."
-            ) from None
         if result.is_error:
             try:
                 payload = json.loads(result.content[0].text)

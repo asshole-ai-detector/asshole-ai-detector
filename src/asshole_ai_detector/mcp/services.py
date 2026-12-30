@@ -1,6 +1,7 @@
 """Explicit service bindings; no models, network clients or default fake results."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -36,12 +37,9 @@ class BackendError(Exception):
     """A bound backend failed (model, index or remote error); details stay in logs."""
 
 
-class InvalidRequest(Exception):
-    """A request passed its schema but is invalid once server settings apply.
-
-    For example, retrieval parameters that break ``dense >= rerank >= evidence``
-    after being merged with the configured values. Reported as invalid_input.
-    """
+# Turns raw tool arguments into the arguments that are validated, e.g. filling
+# unset retrieval parameters with the configured values. Must not raise.
+InputResolver = Callable[[Mapping[str, Any]], Mapping[str, Any]]
 
 
 class InvalidServiceOutput(Exception):
@@ -58,20 +56,30 @@ class ServiceRegistry:
 
     def __init__(self) -> None:
         self._handlers: dict[str, Callable[[BaseModel], Awaitable[BaseModel]]] = {}
+        self._resolvers: dict[str, InputResolver] = {}
 
     def bind[I: BaseModel, O: BaseModel](
         self,
         contract: ToolContract[I, O],
         handler: Callable[[I], Awaitable[O]],
+        *,
+        resolve_input: InputResolver | None = None,
     ) -> None:
+        """Bind ``handler``; ``resolve_input`` runs on the arguments before validation.
+
+        Resolving before validation lets server settings fill unset fields, so
+        cross-field checks (such as ``dense >= rerank >= evidence``) see the
+        values that will actually be used, not the schema defaults.
+        """
+
         async def validated_handler(request: BaseModel) -> BaseModel:
             # Validate here too so service adapters cannot bypass the boundary.
-            # exclude_unset keeps which fields the caller actually set (e.g. a
-            # partial retrieval parameters override), so adapters can tell
-            # explicit values from schema defaults.
-            typed_request = contract.input_model.model_validate(
-                request.model_dump(exclude_unset=True)
-            )
+            # exclude_unset keeps only the fields the caller set, so the
+            # resolver can fill the rest (resolving twice gives the same result).
+            arguments: Mapping[str, Any] = request.model_dump(exclude_unset=True)
+            if resolve_input is not None:
+                arguments = resolve_input(arguments)
+            typed_request = contract.input_model.model_validate(arguments)
             response = await handler(typed_request)
             if not isinstance(response, contract.output_model):
                 raise InvalidServiceOutput
@@ -80,6 +88,19 @@ class ServiceRegistry:
             return contract.output_model.model_validate(response.model_dump())
 
         self._handlers[contract.name] = validated_handler
+        if resolve_input is not None:
+            self._resolvers[contract.name] = resolve_input
+        else:
+            self._resolvers.pop(contract.name, None)
+
+    def validate_input[I: BaseModel](
+        self, contract: ToolContract[I, Any], arguments: Mapping[str, Any]
+    ) -> I:
+        """Resolve (if the tool has a resolver) and validate; raises ValidationError."""
+        resolver = self._resolvers.get(contract.name)
+        if resolver is not None:
+            arguments = resolver(arguments)
+        return contract.input_model.model_validate(arguments)
 
     def available(self, name: str) -> bool:
         return name in self._handlers
@@ -93,4 +114,5 @@ class ServiceRegistry:
     def copy(self) -> "ServiceRegistry":
         registry = ServiceRegistry()
         registry._handlers = self._handlers.copy()
+        registry._resolvers = self._resolvers.copy()
         return registry

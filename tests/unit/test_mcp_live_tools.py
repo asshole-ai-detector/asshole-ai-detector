@@ -246,11 +246,13 @@ def test_cli_binds_only_configured_live_tools(monkeypatch):
     calls = []
     monkeypatch.setattr(
         "asshole_ai_detector.mcp.server.local_classifier_loader",
-        lambda path, device=None: calls.append(("classifier", path)) or (lambda: None),
+        lambda path, device=None, config_path=None: (
+            calls.append(("classifier", path, device, config_path)) or (lambda: None)
+        ),
     )
     built = build_backends(parse_args(["--classifier-checkpoint", "ckpt/best"]))
     assert list(built) == ["classify_verdict"]
-    assert calls == [("classifier", "ckpt/best")]
+    assert calls == [("classifier", "ckpt/best", None, None)]
     assert build_backends(parse_args([])) == {}
 
     for argv in (

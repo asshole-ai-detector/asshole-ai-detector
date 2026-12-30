@@ -128,7 +128,7 @@ backend is configured on the command line; nothing is enabled implicitly. The MC
 for every backend. The four Week 11 tools cannot be bound by any option, and index building (`build_index.py`)
 is not an MCP tool.
 
-The local backends need the CLF-03 (#66) and RAG-06 (#67) code on `main`.
+The local backends use the CLF-03 (#66) and RAG-06 (#67) code, both on `main`.
 
 ### Run with local models and index
 
@@ -150,24 +150,30 @@ uv run --no-sync python -m asshole_ai_detector.mcp.server \
   and whether it is evaluation-safe.
 - Retrieval parameters the caller does not set take the RAG values in `configs/default.yaml` (`--config`
   selects another file): `dense_top_k`, `rerank_top_k`, `evidence_cases` and `rerank_retry_threshold`
-  (20 / 10 / 5 / 0.5 after RAG-06). Only the fields the caller sets override them, so
-  `{"parameters": {"dense_top_k": 50}}` keeps the configured `rerank_top_k` and `evidence_top_k`. The merged
-  values must still satisfy `dense >= rerank >= evidence`, otherwise the call returns `invalid_input`. The same
-  resolution applies to local and remote backends; a remote service always receives the complete parameters.
-  Each partial override is also validated against the schema defaults first, so a value such as
-  `{"dense_top_k": 12}` alone is rejected even though it fits the configured `rerank_top_k`; send
-  `rerank_top_k` and `evidence_top_k` with it.
-- Either backend can be configured alone. `--device` selects `cuda`, `cpu` or `auto`.
+  (20 / 10 / 5 / 0.5 after RAG-06). The server fills them in **before** validating the request, so the
+  `dense >= rerank >= evidence` check sees the values that will actually be used: `{"dense_top_k": 12}` runs
+  as 12 / 10 / 5, while `{"rerank_top_k": 25}` (20 / 25 / 5) returns `invalid_input`. Explicit values always
+  win. The same resolution applies to local and remote backends; a remote service always receives the
+  complete parameters. Discovery still publishes the shared contract unchanged, so the defaults shown in its
+  input schema (30 / 15 / 5) are the contract's, not the server's.
+- `--config` is read and checked at startup (also used by CLF-03 for checkpoints without a saved
+  `max_length`). A missing, empty or invalid file, or invalid `rag` retrieval settings, stop the server with a
+  configuration error (exit code 2).
+- Either backend can be configured alone. `--device` takes `auto` (default: CUDA if available), `cpu`, `cuda`
+  or `cuda:N`; `auto` is resolved by each loader, so the classifier, embedder and reranker all accept it.
 
 Models and the index load **in the background** after the server starts, so discovery answers at once. A call
 made while a backend is still loading waits within its timeout and then returns `service_unavailable` with the
 message that the backend is still loading. A backend that fails to load returns `service_unavailable` for every
-call (the reason is in the server log). Calls to one backend run one at a time; a call that is still waiting for
-the backend when its timeout passes returns `timeout` and is never started afterwards. A call that is already
-running cannot be interrupted inside the model: it finishes in the background and its result is discarded.
+call; the server log gives the error type and message (loading never sees request data). Calls to one backend
+run one at a time; a call that is still waiting for the backend when its timeout passes returns `timeout` and is
+never started afterwards. A call that is already running cannot be interrupted inside the model: it finishes in
+the background and its result is discarded.
 
-On shutdown each backend is closed once: the server waits for a running call before closing the index, a backend
-still loading releases its resources as soon as loading finishes, and later calls return `service_unavailable`.
+On shutdown each backend is closed once and later calls return `service_unavailable`. Resources are never
+released under a running call: the server waits up to 30 s for it, and if it is still running the call
+releases them itself when it finishes. Calls still waiting for the backend do not start. A backend still
+loading releases its resources as soon as loading finishes.
 
 ### Remote inference adapter (ARCH-02 Section 8)
 
@@ -181,8 +187,10 @@ uv run --no-sync python -m asshole_ai_detector.mcp.server \
 The adapter sends `POST {base_url}/tools/{tool_name}` with the tool input as JSON, `Authorization: Bearer
 $MCP_REMOTE_TOKEN` (`--remote-token-env` names another variable) and `X-Request-ID`. The response must be the
 tool's output contract as JSON; it is validated before it is returned. HTTPS is required (plain HTTP only for
-`localhost`). HTTP 502/503/504 and connection errors become `service_unavailable` (remote unreachable); other
-HTTP errors and invalid responses become `backend_error`. Redirects are never followed (a 3xx answer is a
+`localhost`). HTTP 502/503/504 and connection errors become `service_unavailable` (remote unreachable); a remote
+that does not answer in time becomes `timeout` (the socket timeout never exceeds the time left for the call, so
+an abandoned request does not keep the backend busy); other HTTP errors, broken or invalid responses and
+answers over 16 MiB become `backend_error`. The token must be printable ASCII without spaces. Redirects are never followed (a 3xx answer is a
 `backend_error`), so the token only goes to the configured host. The URL must not contain credentials, a query
 or a fragment. No remote service is deployed yet: the Colab side and its feasibility check remain the ARCH-02
 Section 8 follow-up.
@@ -210,7 +218,8 @@ add a request ID:
 
 Successful results carry the same request ID in MCP `_meta`, outside `structuredContent`. With `--log-level INFO`
 the server logs one line per call to stderr: `tool=... request_id=... status=... latency_ms=...`. Logs never
-contain arguments, scenario text, exception messages or tokens.
+contain arguments, scenario text or tokens, and errors during a call are logged by type only (their message
+could contain the scenario). Only load failures, which happen before any request, log their message.
 
 `--log-level` applies only to this project's loggers. Library loggers (the MCP SDK, HTTP, model libraries) stay at
 `WARNING` even with `DEBUG`, because the SDK can log whole messages at debug level; any library record that is
@@ -232,11 +241,18 @@ async with LiveToolsClient(parameters, timeout=120) as tools:
     evidence = await tools.retrieve_similar_cases("Neutralized scenario ...")  # RetrieveSimilarCasesOutput
 ```
 
-Inputs are validated before sending and outputs against the shared contracts. Any failure raises
-`ToolCallError` with `code` (the server codes above, or `client_timeout`, `protocol_error`, `connection_error`,
-`invalid_output`), `message` and `request_id`. `connection_error` means the server could not start (for example a
-configuration error such as a missing token) or its process stopped. Only the fields the caller set are sent, so
-unset retrieval parameters take the server's configured values.
+Inputs are validated before sending and outputs against the shared contracts. Any failure, including
+`available_tools()`, raises `ToolCallError` with `code` (the server codes above, or `client_timeout`,
+`protocol_error`, `connection_error`, `invalid_output`), `message` and `request_id`. `connection_error` means the
+server could not start (for example a configuration error such as a missing token) or its process stopped. A
+`ToolCallError` (or any other exception) raised inside `async with LiveToolsClient(...)` reaches the caller
+unchanged, never wrapped in an `ExceptionGroup`, so a plain `except ToolCallError` works.
+
+Only the fields the caller set are sent, so unset retrieval parameters take the server's configured values. A
+partial override is checked field by field on the client (type and range) and the order check runs on the
+server after resolution; pass it as a mapping, e.g.
+`await tools.retrieve_similar_cases({"neutralized_scenario": text, "parameters": {"dense_top_k": 12}})`, because a
+`RetrievalParameters` object checks the order against the schema defaults when it is created.
 
 ### MCP-02 tests
 
@@ -247,8 +263,12 @@ adapter (auth, HTTPS rule, error mapping), Week 11 tools staying unavailable, sa
 `tests/unit/test_mcp_review_fixes.py` adds regressions for the review: redirects never forwarding the token
 (real local HTTP servers), DEBUG logs without scenario text, queued calls that expire never running, configured
 retrieval defaults with partial overrides (local and remote), token forwarding to a real stdio server with a
-remote backend, the Week 11 binding guard, and shutdown during loading or a running call. They use synthetic
-services and local `127.0.0.1` HTTP servers only: no model downloads, index, external network or GPU.
+remote backend, the Week 11 binding guard, and shutdown during loading or a running call.
+`tests/unit/test_mcp_review_round2.py` covers the second review: `--device auto` for every loader, remote socket
+timeouts reported as `timeout` and bounded by the call deadline, `available_tools()` errors, errors raised inside
+`async with` (real stdio subprocess), cleanup deferred while a call outlasts shutdown, queued calls after shutdown,
+and configuration errors (exit code 2). They use synthetic services and local `127.0.0.1` HTTP servers only: no
+model downloads, index, external network or GPU.
 
 ## Verification
 
@@ -256,7 +276,7 @@ services and local `127.0.0.1` HTTP servers only: no model downloads, index, ext
 uv sync --locked
 uv run pytest tests/unit/test_mcp_contracts.py tests/integration/test_mcp_stdio.py \
   tests/unit/test_mcp_live_tools.py tests/integration/test_mcp_live_stdio.py \
-  tests/unit/test_mcp_review_fixes.py
+  tests/unit/test_mcp_review_fixes.py tests/unit/test_mcp_review_round2.py
 uv run pytest
 uv run ruff check .
 uv run ruff format --check src/asshole_ai_detector/mcp tests/unit/test_mcp_contracts.py tests/integration/test_mcp_stdio.py

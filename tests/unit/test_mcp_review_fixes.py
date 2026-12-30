@@ -14,12 +14,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from mcp import Client, StdioServerParameters
+from pydantic import ValidationError
 
 from asshole_ai_detector.mcp.backends import (
     BlockingBackend,
     configured_retrieval_parameters,
     remote_loader,
-    retrieval_preparer,
+    retrieval_input_resolver,
 )
 from asshole_ai_detector.mcp.client import (
     LiveToolsClient,
@@ -36,7 +37,6 @@ from asshole_ai_detector.mcp.server import (
 )
 from asshole_ai_detector.mcp.services import (
     BackendError,
-    InvalidRequest,
     ServiceRegistry,
     ServiceTimeout,
     ServiceUnavailable,
@@ -293,10 +293,38 @@ async def test_call_that_expires_while_queued_never_executes():
 # 4. Retrieval parameters keep the configured defaults --------------------------------
 
 
+def resolver():
+    return retrieval_input_resolver(configured_retrieval_parameters(RAG))
+
+
 def resolve(arguments):
-    prepare = retrieval_preparer(configured_retrieval_parameters(RAG))
-    request = tools.RetrieveSimilarCasesInput.model_validate(arguments)
-    return prepare(request).parameters
+    return tools.RetrieveSimilarCasesInput.model_validate(
+        resolver()(arguments)
+    ).parameters
+
+
+def triple(parameters):
+    return parameters.dense_top_k, parameters.rerank_top_k, parameters.evidence_top_k
+
+
+def retrieval_backend(seen):
+    def retrieve(request):
+        seen.append(request.parameters)
+        return retrieval_output()
+
+    return BlockingBackend(
+        "retrieve_similar_cases",
+        lambda: (retrieve, None),
+        timeout=5,
+        resolve_input=resolver(),
+    )
+
+
+def in_memory_client(server):
+    client = LiveToolsClient.__new__(LiveToolsClient)  # in-memory transport for tests
+    client.timeout = 5
+    client._client = Client(server)
+    return client
 
 
 def test_unset_parameters_use_the_configured_values():
@@ -306,13 +334,8 @@ def test_unset_parameters_use_the_configured_values():
 
 
 def test_partial_override_keeps_the_other_configured_values():
-    parameters = resolve(
-        {"neutralized_scenario": "x", "parameters": {"dense_top_k": 50}}
-    )
-    assert (
-        parameters.dense_top_k,
-        parameters.rerank_top_k,
-        parameters.evidence_top_k,
+    assert triple(
+        resolve({"neutralized_scenario": "x", "parameters": {"dense_top_k": 50}})
     ) == (
         50,
         10,
@@ -324,38 +347,32 @@ def test_partial_override_keeps_the_other_configured_values():
     assert (parameters.dense_top_k, parameters.reranker_threshold) == (20, 0.7)
 
 
-def test_override_invalid_after_merging_is_rejected():
+def test_partial_override_is_checked_against_the_configured_values():
+    # 12 < schema default rerank 15, but valid with the configured rerank 10.
+    assert triple(
+        resolve({"neutralized_scenario": "x", "parameters": {"dense_top_k": 12}})
+    ) == (
+        12,
+        10,
+        5,
+    )
     # rerank 25 fits the schema default dense 30 but not the configured dense 20.
-    with pytest.raises(InvalidRequest):
-        resolve(
-            {
-                "neutralized_scenario": "x",
-                "parameters": {"rerank_top_k": 25, "evidence_top_k": 5},
-            }
-        )
+    with pytest.raises(ValidationError):
+        resolve({"neutralized_scenario": "x", "parameters": {"rerank_top_k": 25}})
+    for bad in (None, [], "20", {"dense_top_k": 0}, {"unknown": 1}):
+        with pytest.raises(ValidationError):
+            resolve({"neutralized_scenario": "x", "parameters": bad})
 
 
-async def test_server_resolves_parameters_and_maps_invalid_merges():
+async def test_server_resolves_parameters_before_validation():
     seen = []
-
-    def retrieve(request):
-        seen.append(request.parameters)
-        return retrieval_output()
-
-    backends = {
-        "retrieve_similar_cases": BlockingBackend(
-            "retrieve_similar_cases",
-            lambda: (retrieve, None),
-            timeout=5,
-            prepare=retrieval_preparer(configured_retrieval_parameters(RAG)),
-        )
-    }
+    backends = {"retrieve_similar_cases": retrieval_backend(seen)}
     async with Client(create_server(services=registry_for(backends))) as client:
         ok = await client.call_tool(
             "retrieve_similar_cases",
             {
                 "neutralized_scenario": SECRET_SCENARIO,
-                "parameters": {"dense_top_k": 50},
+                "parameters": {"dense_top_k": 12},
             },
         )
         bad = await client.call_tool(
@@ -366,22 +383,33 @@ async def test_server_resolves_parameters_and_maps_invalid_merges():
             },
         )
     assert not ok.is_error
-    assert (seen[0].dense_top_k, seen[0].rerank_top_k, seen[0].evidence_top_k) == (
-        50,
-        10,
-        5,
-    )
+    assert triple(seen[0]) == (12, 10, 5)
     payload = error_payload(bad)
     assert payload["code"] == "invalid_input"
     assert payload["request_id"]
     assert SECRET_SCENARIO not in json.dumps(payload)
-    assert len(seen) == 1
+    assert len(seen) == 1  # the invalid request never reached the backend
 
 
-def write_config(tmp_path):
+async def test_registry_resolves_typed_in_process_requests():
+    seen = []
+    registry = registry_for({"retrieve_similar_cases": retrieval_backend(seen)})
+    request = tools.RetrieveSimilarCasesInput(
+        neutralized_scenario="x", parameters=tools.RetrievalParameters(dense_top_k=40)
+    )
+    await registry.invoke("retrieve_similar_cases", request)
+    await registry.invoke(
+        "retrieve_similar_cases",
+        tools.RetrieveSimilarCasesInput(neutralized_scenario="x"),
+    )
+    assert [triple(parameters) for parameters in seen] == [(40, 10, 5), (20, 10, 5)]
+
+
+def write_config(tmp_path, rag=None):
     path = tmp_path / "config.yaml"
+    values = RAG if rag is None else rag
     path.write_text(
-        "rag:\n" + "".join(f"  {key}: {value}\n" for key, value in RAG.items()),
+        "rag:\n" + "".join(f"  {key}: {value}\n" for key, value in values.items()),
         encoding="utf-8",
     )
     return str(path)
@@ -399,7 +427,7 @@ async def test_remote_retrieval_receives_the_full_configured_parameters(
         async with Client(create_server(services=registry_for(backends))) as client:
             result = await client.call_tool(
                 "retrieve_similar_cases",
-                {"neutralized_scenario": "x", "parameters": {"evidence_top_k": 3}},
+                {"neutralized_scenario": "x", "parameters": {"dense_top_k": 12}},
             )
     finally:
         for backend in backends.values():
@@ -407,43 +435,80 @@ async def test_remote_retrieval_receives_the_full_configured_parameters(
     assert not result.is_error
     sent = json.loads(recorder.requests[0][2])["parameters"]
     assert sent == {
-        "dense_top_k": 20,
+        "dense_top_k": 12,
         "rerank_top_k": 10,
-        "evidence_top_k": 3,
+        "evidence_top_k": 5,
         "reranker_threshold": 0.5,
     }
 
 
 async def test_typed_client_sends_only_the_parameters_the_caller_set():
     seen = []
-
-    def retrieve(request):
-        seen.append(request.parameters)
-        return retrieval_output()
-
-    backends = {
-        "retrieve_similar_cases": BlockingBackend(
-            "retrieve_similar_cases",
-            lambda: (retrieve, None),
-            timeout=5,
-            prepare=retrieval_preparer(configured_retrieval_parameters(RAG)),
-        )
-    }
-    server = create_server(services=registry_for(backends))
-    client = LiveToolsClient.__new__(
-        LiveToolsClient
-    )  # in-memory transport for the test
-    client.timeout = 5
-    client._client = Client(server)
-    async with client:
+    server = create_server(
+        services=registry_for({"retrieve_similar_cases": retrieval_backend(seen)})
+    )
+    async with in_memory_client(server) as client:
         model = tools.RetrieveSimilarCasesInput(
             neutralized_scenario="x",
             parameters=tools.RetrievalParameters(dense_top_k=40),
         )
         await client.retrieve_similar_cases(model)
         await client.retrieve_similar_cases("x")
-    assert (seen[0].dense_top_k, seen[0].rerank_top_k) == (40, 10)
-    assert (seen[1].dense_top_k, seen[1].rerank_top_k) == (20, 10)
+        await client.retrieve_similar_cases(
+            {"neutralized_scenario": "x", "parameters": {"dense_top_k": 12}}
+        )
+    assert [triple(parameters) for parameters in seen] == [
+        (40, 10, 5),
+        (20, 10, 5),
+        (12, 10, 5),
+    ]
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"dense_top_k": 0},
+        {"reranker_threshold": 1.5},
+        {"unknown": 1},
+        None,
+        "20",
+        {
+            "dense_top_k": 5,
+            "rerank_top_k": 10,
+            "evidence_top_k": 5,
+            "reranker_threshold": 0.5,
+        },
+    ],
+)
+async def test_typed_client_rejects_invalid_parameters_locally(parameters):
+    seen = []
+    server = create_server(
+        services=registry_for({"retrieve_similar_cases": retrieval_backend(seen)})
+    )
+    async with in_memory_client(server) as client:
+        with pytest.raises(ToolCallError) as error:
+            await client.retrieve_similar_cases(
+                {"neutralized_scenario": SECRET_SCENARIO, "parameters": parameters}
+            )
+    assert error.value.code == "invalid_input"
+    assert SECRET_SCENARIO not in str(error.value)
+    assert seen == []
+
+
+async def test_server_rejects_a_partial_override_only_once_resolved():
+    # The client cannot check the order of a partial override; the server does.
+    seen = []
+    server = create_server(
+        services=registry_for({"retrieve_similar_cases": retrieval_backend(seen)})
+    )
+    async with in_memory_client(server) as client:
+        with pytest.raises(ToolCallError) as error:
+            await client.retrieve_similar_cases(
+                {"neutralized_scenario": "x", "parameters": {"rerank_top_k": 25}}
+            )
+    assert error.value.code == "invalid_input"
+    assert error.value.request_id
+    assert seen == []
 
 
 # 5. Typed client forwards the remote token ------------------------------------------

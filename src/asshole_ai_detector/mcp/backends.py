@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import http.client
 import json
 import logging
+import math
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -28,11 +31,11 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from asshole_ai_detector.schemas import tools
 
-from .services import BackendError, InvalidRequest, ServiceTimeout, ServiceUnavailable
+from .services import BackendError, InputResolver, ServiceTimeout, ServiceUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +44,11 @@ logger = logging.getLogger(__name__)
 current_request_id: contextvars.ContextVar[str] = contextvars.ContextVar(
     "current_request_id", default="-"
 )
+# Monotonic deadline of the call running in this worker thread (None outside a
+# BlockingBackend call); remote calls never wait past it.
+current_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "current_deadline", default=None
+)
 
 Call = Callable[[BaseModel], BaseModel]
 # A loader returns the blocking call and an optional cleanup function.
@@ -48,7 +56,7 @@ Loader = Callable[[], tuple[Call, Callable[[], None] | None]]
 
 
 class _Expired(Exception):
-    """A queued call reached its deadline before it could start."""
+    """The call's deadline passed before it could start."""
 
 
 class BlockingBackend:
@@ -60,9 +68,10 @@ class BlockingBackend:
     waits for the backend is never started afterwards. A call that is already
     running cannot be stopped inside the model: it finishes in the background
     and its result is discarded; later calls wait behind it within their own
-    timeout. ``prepare`` turns a validated request into the one the backend
-    receives (for example resolving retrieval parameters) and may raise
-    ``InvalidRequest``.
+    timeout.
+
+    ``resolve_input`` is not used here: ``registry_for`` passes it to the
+    registry, which applies it to the arguments before validation.
     """
 
     def __init__(
@@ -71,18 +80,25 @@ class BlockingBackend:
         loader: Loader,
         *,
         timeout: float,
-        prepare: Callable[[BaseModel], BaseModel] | None = None,
+        resolve_input: InputResolver | None = None,
     ) -> None:
-        if not timeout > 0:
-            raise ValueError("timeout must be positive")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, int | float)
+            or not (math.isfinite(timeout) and timeout > 0)
+        ):
+            raise ValueError("timeout must be a positive number")
         self.name = name
-        self.timeout = timeout
+        self.timeout = float(timeout)
+        self.resolve_input = resolve_input
         self._loader = loader
-        self._prepare = prepare
         self._call: Call | None = None
         self._cleanup: Callable[[], None] | None = None
+        # Cleanup that close() could not run because a call still held the
+        # backend; the call runs it when it finishes.
+        self._pending_cleanup: Callable[[], None] | None = None
         self._ready = threading.Event()
-        self._state_lock = threading.Lock()  # guards started/closed/cleanup
+        self._state_lock = threading.Lock()  # guards started/closed/cleanup fields
         self._started = False
         self._closed = False
         self._call_lock = (
@@ -102,10 +118,13 @@ class BlockingBackend:
         try:
             call, cleanup = self._loader()
         except Exception as error:  # noqa: BLE001 -- reported as load_failed
+            # Loading never sees request data, so the message is safe to log and
+            # is needed to fix the configuration (path, missing GPU, ...).
             logger.error(
-                "backend=%s category=load_failed error_type=%s",
+                "backend=%s category=load_failed error_type=%s detail=%s",
                 self.name,
                 type(error).__name__,
+                error,
             )
             self._ready.set()
             return
@@ -123,8 +142,10 @@ class BlockingBackend:
     def close(self, *, wait_seconds: float = 30.0) -> None:
         """Release backend resources once; later calls report ``closed``.
 
-        Waits up to ``wait_seconds`` for a load in progress so its resources
-        are released here; a load that finishes later releases them itself.
+        Waits up to ``wait_seconds`` for a load in progress (a load that
+        finishes later releases its resources itself) and for a running call.
+        Resources are never released under a running call: if the call outlasts
+        the wait, it releases them itself when it finishes.
         """
         with self._state_lock:
             if self._closed:
@@ -135,18 +156,45 @@ class BlockingBackend:
             self._ready.wait(wait_seconds)
         with self._state_lock:
             cleanup, self._cleanup, self._call = self._cleanup, None, None
-        if cleanup is not None:
-            # Wait for a running call so an index is not closed under it.
-            acquired = self._call_lock.acquire(timeout=wait_seconds)
+        if cleanup is None:
+            return
+        if self._call_lock.acquire(timeout=wait_seconds):
             try:
                 _run_cleanup(self.name, cleanup)
             finally:
-                if acquired:
-                    self._call_lock.release()
+                self._call_lock.release()
+            return
+        # Hand the cleanup to the running call. Under the state lock: either the
+        # backend became free (clean up now) or its holder will see the pending
+        # cleanup when it releases the backend (see ``_release``).
+        with self._state_lock:
+            acquired = self._call_lock.acquire(blocking=False)
+            if not acquired:
+                self._pending_cleanup = cleanup
+        if acquired:
+            try:
+                _run_cleanup(self.name, cleanup)
+            finally:
+                self._call_lock.release()
+        else:
+            logger.warning(
+                "backend=%s status=cleanup_deferred reason=call_still_running",
+                self.name,
+            )
+
+    def _release(self) -> None:
+        """Release the backend, first running a cleanup deferred by ``close``."""
+        with self._state_lock:
+            cleanup, self._pending_cleanup = self._pending_cleanup, None
+            if cleanup is None:
+                self._call_lock.release()
+                return
+        try:
+            _run_cleanup(self.name, cleanup)
+        finally:
+            self._call_lock.release()
 
     async def __call__(self, request: BaseModel) -> BaseModel:
-        if self._prepare is not None:
-            request = self._prepare(request)  # may raise InvalidRequest
         self.start()
         deadline = time.monotonic() + self.timeout
         if self._closed:
@@ -169,12 +217,18 @@ class BlockingBackend:
             if remaining <= 0 or not self._call_lock.acquire(timeout=remaining):
                 raise _Expired
             try:
-                # Re-check after waiting in the queue: never start an expired call.
+                # Re-check after waiting in the queue: never start an expired
+                # call, or one whose resources were released by close().
                 if abandoned.is_set() or time.monotonic() >= deadline:
                     raise _Expired
+                if self._closed:
+                    raise ServiceUnavailable("closed")
+                current_deadline.set(
+                    deadline
+                )  # remote calls bound their socket timeout
                 return call(request)
             finally:
-                self._call_lock.release()
+                self._release()
 
         try:
             return await asyncio.wait_for(
@@ -207,70 +261,91 @@ def _run_cleanup(name: str, cleanup: Callable[[], None]) -> None:
         )
 
 
-# Retrieval parameters -----------------------------------------------------------
+# Device and retrieval settings ------------------------------------------------------
+
+_DEVICE_PATTERN = re.compile(r"cpu|cuda(:\d+)?")
+
+
+def normalize_device(device: str | None) -> str | None:
+    """``auto`` (or nothing) becomes ``None``: each loader then picks CUDA if available.
+
+    The RAG loaders only understand ``None``, ``cpu`` or ``cuda[:N]``; passing
+    ``auto`` through would make the retrieval backend fail to load.
+    """
+    if device is None:
+        return None
+    value = device.strip().lower()
+    if value == "auto":
+        return None
+    if not _DEVICE_PATTERN.fullmatch(value):
+        raise ValueError("device must be auto, cpu, cuda or cuda:N")
+    return value
 
 
 def configured_retrieval_parameters(
     rag: Mapping[str, Any],
 ) -> tools.RetrievalParameters:
-    """The server's retrieval defaults from the ``rag`` section of the config."""
-    return tools.RetrievalParameters(
-        dense_top_k=int(rag["dense_top_k"]),
-        rerank_top_k=int(rag["rerank_top_k"]),
-        evidence_top_k=int(rag["evidence_cases"]),
-        reranker_threshold=float(rag["rerank_retry_threshold"]),
+    """The server's retrieval defaults from the ``rag`` section of the config.
+
+    Validated by the shared contract (no silent int/float conversion), so a
+    bad config fails at startup; raises KeyError or ValidationError.
+    """
+    return tools.RetrievalParameters.model_validate(
+        {
+            "dense_top_k": rag["dense_top_k"],
+            "rerank_top_k": rag["rerank_top_k"],
+            "evidence_top_k": rag["evidence_cases"],
+            "reranker_threshold": rag["rerank_retry_threshold"],
+        }
     )
 
 
-def retrieval_preparer(
-    configured: tools.RetrievalParameters,
-) -> Callable[[BaseModel], BaseModel]:
-    """Fill every retrieval parameter the caller did not set with the configured value.
+def retrieval_input_resolver(configured: tools.RetrievalParameters) -> InputResolver:
+    """Fill the retrieval parameters the caller did not set with the configured values.
 
-    A partial override such as ``{"dense_top_k": 50}`` keeps the configured
-    ``rerank_top_k`` and ``evidence_top_k`` instead of the schema defaults, and
-    the backend (local or remote) always receives the complete parameters.
-    Overrides that break ``dense >= rerank >= evidence`` once merged raise
-    ``InvalidRequest``.
+    Runs on the raw arguments before validation, so the cross-field check
+    ``dense >= rerank >= evidence`` sees the values that will be used: with the
+    configured 20/10/5, ``{"dense_top_k": 12}`` is valid (12/10/5) and
+    ``{"rerank_top_k": 25}`` is rejected (20/25/5). Explicit values always win,
+    and every backend (local or remote) receives the complete parameters.
     """
+    defaults = configured.model_dump()
 
-    def prepare(request: BaseModel) -> BaseModel:
-        if not isinstance(request, tools.RetrieveSimilarCasesInput):
-            raise InvalidRequest
-        explicit: dict[str, Any] = {}
-        if "parameters" in request.model_fields_set:
-            parameters = request.parameters
-            explicit = parameters.model_dump(include=parameters.model_fields_set)
-        try:
-            resolved = tools.RetrievalParameters.model_validate(
-                {**configured.model_dump(), **explicit}
-            )
-            return tools.RetrieveSimilarCasesInput.model_validate(
-                {
-                    **request.model_dump(exclude={"parameters"}),
-                    "parameters": resolved.model_dump(),
-                }
-            )
-        except ValidationError:
-            raise InvalidRequest from None
+    def resolve(arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+        explicit = arguments.get("parameters", {})
+        if not isinstance(explicit, Mapping):
+            return arguments  # not an object: validation rejects it
+        return {**arguments, "parameters": {**defaults, **explicit}}
 
-    return prepare
+    return resolve
 
 
 # Local services -----------------------------------------------------------------
 
 
 def local_classifier_loader(
-    checkpoint_dir: str | Path, *, device: str | None = None
+    checkpoint_dir: str | Path,
+    *,
+    device: str | None = None,
+    config_path: str | Path | None = None,
 ) -> Loader:
-    """CLF-03 calibrated checkpoint; fails to load if it is not calibrated."""
+    """CLF-03 calibrated checkpoint; fails to load if it is not calibrated.
+
+    ``config_path`` is the server's ``--config`` (CLF-03 reads ``max_length``
+    from it only for checkpoints that do not record it).
+    """
+    resolved_device = normalize_device(device)
 
     def load() -> tuple[Call, None]:
         from asshole_ai_detector.classifier.predict import load_classifier_service
 
-        service = load_classifier_service(
-            Path(checkpoint_dir), device=device, require_calibrated=True
-        )
+        options: dict[str, Any] = {
+            "device": resolved_device,
+            "require_calibrated": True,
+        }
+        if config_path is not None:
+            options["config_path"] = Path(config_path)
+        service = load_classifier_service(Path(checkpoint_dir), **options)
         return service.classify_verdict, None
 
     return load
@@ -286,8 +361,10 @@ def local_retrieval_loader(
 ) -> Loader:
     """RAG-02 index (verified by ``open_index``), RAG-01 embedder, Qwen3 reranker.
 
-    Requests reach the service with complete parameters (``retrieval_preparer``).
+    Requests reach the service with complete parameters (resolved by
+    ``retrieval_input_resolver`` before validation).
     """
+    resolved_device = normalize_device(device)
 
     def load() -> tuple[Call, Callable[[], None]]:
         import yaml
@@ -344,9 +421,9 @@ def local_retrieval_loader(
                 index=opened.collection,
                 get_case=opened.get_case,
                 score_pairs=load_qwen3_reranker(
-                    RerankerConfig.from_mapping(rag), device=device
+                    RerankerConfig.from_mapping(rag), device=resolved_device
                 ),
-                embedder=load_qwen3_embedder(embedding_config, device=device),
+                embedder=load_qwen3_embedder(embedding_config, device=resolved_device),
                 config=RetrievalConfig.from_mapping(rag),
             )
         except BaseException:
@@ -370,12 +447,21 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
+# Generous for five evidence cases; a larger answer is treated as a backend error.
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class ResponseTooLarge(Exception):
+    """The remote answer exceeded ``MAX_RESPONSE_BYTES``."""
 
 
 def _post(url: str, body: bytes, headers: dict[str, str], timeout: float) -> bytes:
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     with _OPENER.open(request, timeout=timeout) as response:
-        return response.read()
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise ResponseTooLarge
+    return raw
 
 
 def check_remote_url(base_url: str) -> str:
@@ -413,7 +499,8 @@ def remote_loader(
 
     The remote service answers with the tool's output contract as JSON.
     Redirects are refused, so the token only ever goes to the configured host.
-    The token comes from the environment only and is never logged.
+    The token comes from the environment only and is never logged. A remote
+    that does not answer before the call's deadline is reported as a timeout.
     """
     url = f"{check_remote_url(base_url)}/tools/{tool_name}"
     token = os.environ.get(token_env, "").strip()
@@ -421,8 +508,19 @@ def remote_loader(
         raise ValueError(
             f"Set {token_env} for the remote inference service (never commit it)"
         )
+    if any(ord(char) < 33 or ord(char) > 126 for char in token):
+        # The value is never echoed; HTTP headers need printable ASCII.
+        raise ValueError(f"{token_env} contains spaces or non-printable characters")
 
     def call(request: BaseModel) -> BaseModel:
+        # Never wait past the tool deadline: an abandoned remote call would
+        # otherwise keep the backend busy for a whole extra timeout.
+        deadline = current_deadline.get()
+        socket_timeout = (
+            timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        )
+        if socket_timeout <= 0:
+            raise ServiceTimeout
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token}",
@@ -430,7 +528,10 @@ def remote_loader(
         }
         body = json.dumps(request.model_dump(mode="json")).encode("utf-8")
         try:
-            raw = post(url, body, headers, timeout)
+            raw = post(url, body, headers, socket_timeout)
+        except TimeoutError:
+            # socket.timeout is TimeoutError: a slow remote is a timeout, not "unreachable".
+            raise ServiceTimeout from None
         except urllib.error.HTTPError as error:
             error.close()
             # Status code only: the body may echo the request.
@@ -443,8 +544,22 @@ def remote_loader(
             if error.code in (502, 503, 504):
                 raise ServiceUnavailable("remote_unreachable") from None
             raise BackendError from None
-        except (urllib.error.URLError, OSError):
+        except urllib.error.URLError as error:
+            if isinstance(error.reason, TimeoutError):
+                raise ServiceTimeout from None
             raise ServiceUnavailable("remote_unreachable") from None
+        except OSError:
+            # Includes a dropped connection (RemoteDisconnected is a ConnectionError).
+            raise ServiceUnavailable("remote_unreachable") from None
+        except (http.client.HTTPException, ResponseTooLarge) as error:
+            # Broken or oversized answer from a reachable service.
+            logger.error(
+                "backend=%s request_id=%s category=remote_bad_response error_type=%s",
+                tool_name,
+                current_request_id.get(),
+                type(error).__name__,
+            )
+            raise BackendError from None
         try:
             return output_model.model_validate(json.loads(raw.decode("utf-8")))
         except ValueError:
