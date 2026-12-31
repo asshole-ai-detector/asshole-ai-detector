@@ -21,13 +21,17 @@ import logging
 import math
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
+from concurrent.futures import Future
+from contextlib import ExitStack, suppress
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
@@ -40,12 +44,12 @@ from .services import BackendError, InputResolver, ServiceTimeout, ServiceUnavai
 logger = logging.getLogger(__name__)
 
 # Set by the server for each tool call; read in worker threads for logs and
-# remote request headers (asyncio.to_thread copies the context).
+# remote request headers (submission copies the context).
 current_request_id: contextvars.ContextVar[str] = contextvars.ContextVar(
     "current_request_id", default="-"
 )
 # Monotonic deadline of the call running in this worker thread (None outside a
-# BlockingBackend call); remote calls never wait past it.
+# BlockingBackend call); bounds remote socket I/O.
 current_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "current_deadline", default=None
 )
@@ -57,6 +61,61 @@ Loader = Callable[[], tuple[Call, Callable[[], None] | None]]
 
 class _Expired(Exception):
     """The call's deadline passed before it could start."""
+
+
+def _notify(waiter: asyncio.Future[None]) -> bool:
+    """Schedule a wakeup on the waiter's own loop, unless it has closed."""
+
+    def wake() -> None:
+        if not waiter.done():
+            waiter.set_result(None)
+
+    loop = waiter.get_loop()
+    try:
+        loop.call_soon_threadsafe(wake)
+    except RuntimeError:
+        if not loop.is_closed():
+            raise
+        return False
+    return True
+
+
+class _Phase(Enum):
+    QUEUED = auto()
+    SUBMITTED = auto()
+    RUNNING = auto()
+    ABANDONED = auto()
+    COMPLETED = auto()
+
+
+class _Ticket(asyncio.Future[None]):
+    """Loop-local turn notification with ownership guarded by the backend lock."""
+
+    def __init__(self, backend: BlockingBackend, deadline: float) -> None:
+        super().__init__()
+        self.backend = backend
+        self.deadline = deadline
+        self.phase = _Phase.QUEUED
+
+    def expired(self) -> bool:
+        return self.get_loop().is_closed() or time.monotonic() >= self.deadline
+
+    def cancel(self, msg=None) -> bool:
+        # Task.cancel() calls this even during handoff, before the task resumes.
+        self.backend._abandon(self)
+        return super().cancel(msg)
+
+
+class _CallResult(asyncio.Future[BaseModel]):
+    """Continue synchronous cancellation after the caller stops awaiting its turn."""
+
+    def __init__(self, ticket: _Ticket) -> None:
+        super().__init__()
+        self.ticket = ticket
+
+    def cancel(self, msg=None) -> bool:
+        self.ticket.backend._abandon(self.ticket)
+        return super().cancel(msg)
 
 
 class BlockingBackend:
@@ -97,22 +156,25 @@ class BlockingBackend:
         # Cleanup that close() could not run because a call still held the
         # backend; the call runs it when it finishes.
         self._pending_cleanup: Callable[[], None] | None = None
-        self._ready = threading.Event()
-        self._state_lock = threading.Lock()  # guards started/closed/cleanup fields
+        # The loader signals synchronous close() and callers on any event loop.
+        self._ready: Future[None] = Future()
+        self._load_waiters: set[asyncio.Future[None]] = set()
+        self._state_lock = threading.Lock()  # guards lifecycle and both queues
         self._started = False
         self._closed = False
-        self._call_lock = (
-            threading.Lock()
-        )  # models and indexes are not shared concurrently
+        # The head owns admission. Futures are only wakeups, never shared awaits.
+        self._queue: deque[_Ticket] = deque()
+        self._call_lock = threading.Lock()  # worker ownership vs synchronous close()
 
     def start(self) -> None:
         with self._state_lock:
             if self._started or self._closed:
                 return
+            # Only a successfully launched loader can signal _ready to close().
+            threading.Thread(
+                target=self._load, name=f"load-{self.name}", daemon=True
+            ).start()
             self._started = True
-        threading.Thread(
-            target=self._load, name=f"load-{self.name}", daemon=True
-        ).start()
 
     def _load(self) -> None:
         try:
@@ -126,7 +188,7 @@ class BlockingBackend:
                 type(error).__name__,
                 error,
             )
-            self._ready.set()
+            self._finish_load()
             return
         with self._state_lock:
             closed = self._closed
@@ -137,7 +199,28 @@ class BlockingBackend:
             _run_cleanup(self.name, cleanup)
         elif not closed:
             logger.info("backend=%s status=ready", self.name)
-        self._ready.set()
+        self._finish_load()
+
+    def _finish_load(self) -> None:
+        with self._state_lock:
+            self._ready.set_result(None)
+            waiters, self._load_waiters = self._load_waiters, set()
+        for waiter in waiters:
+            _notify(waiter)
+
+    async def _wait_ready(self) -> None:
+        # A cancelled/expired call drops its own notification immediately.
+        # The shared readiness future never holds a reference to a caller's loop.
+        with self._state_lock:
+            if self._ready.done():
+                return
+            waiter = asyncio.get_running_loop().create_future()
+            self._load_waiters.add(waiter)
+        try:
+            await waiter
+        finally:
+            with self._state_lock:
+                self._load_waiters.discard(waiter)
 
     def close(self, *, wait_seconds: float = 30.0) -> None:
         """Release backend resources once; later calls report ``closed``.
@@ -153,7 +236,8 @@ class BlockingBackend:
             self._closed = True
             started = self._started
         if started:
-            self._ready.wait(wait_seconds)
+            with suppress(TimeoutError):
+                self._ready.result(timeout=wait_seconds)
         with self._state_lock:
             cleanup, self._cleanup, self._call = self._cleanup, None, None
         if cleanup is None:
@@ -194,14 +278,97 @@ class BlockingBackend:
         finally:
             self._call_lock.release()
 
+    def _advance_locked(self) -> None:
+        """Skip dead or expired turns, waking only the next eligible caller."""
+        while self._queue:
+            head = self._queue[0]
+            if head.phase is _Phase.RUNNING:
+                return
+            if not head.expired() and (head.phase is _Phase.SUBMITTED or _notify(head)):
+                return
+            head.phase = _Phase.ABANDONED
+            self._queue.popleft()
+
+    def _retire_locked(self, ticket: _Ticket, phase: _Phase) -> None:
+        """Only the current head can pass its turn to the next request."""
+        ticket.phase = phase
+        head = self._queue[0] is ticket
+        self._queue.remove(ticket)
+        if head:
+            self._advance_locked()
+
+    def _abandon(self, ticket: _Ticket) -> None:
+        """Only unclaimed work can be withdrawn. A running worker releases itself."""
+        with self._state_lock:
+            if ticket.phase in (_Phase.QUEUED, _Phase.SUBMITTED):
+                self._retire_locked(ticket, _Phase.ABANDONED)
+
+    async def _wait_turn(self, ticket: _Ticket) -> None:
+        """Watch predecessor deadlines on this caller's loop, even if theirs stop."""
+        loop = asyncio.get_running_loop()
+        timer: asyncio.TimerHandle | None = None
+
+        def check_deadlines() -> None:
+            nonlocal timer
+            with self._state_lock:
+                if ticket.phase is not _Phase.QUEUED:
+                    return
+                now = time.monotonic()
+                if self._queue[0].expired():
+                    self._advance_locked()
+                # Only earlier, unclaimed turns can need a wakeup. A running
+                # worker always releases itself, including after its deadline.
+                wake_at = ticket.deadline
+                for prior in self._queue:
+                    if prior is ticket:
+                        break
+                    if (
+                        prior.phase is not _Phase.RUNNING
+                        and now < prior.deadline < wake_at
+                    ):
+                        wake_at = prior.deadline
+            if wake_at < ticket.deadline:
+                timer = loop.call_later(wake_at - time.monotonic(), check_deadlines)
+
+        check_deadlines()
+        try:
+            await ticket
+        finally:
+            if timer is not None:
+                timer.cancel()
+
+    async def _admit(
+        self, call: Call, request: BaseModel, deadline: float
+    ) -> _CallResult:
+        ticket = _Ticket(self, deadline)
+        with self._state_lock:
+            if self._closed:
+                raise ServiceUnavailable("closed")
+            # A stopped loop may never process its timeout or executor callback.
+            if self._queue and self._queue[0].expired():
+                self._advance_locked()
+            queued = bool(self._queue)
+            self._queue.append(ticket)
+        try:
+            if queued:
+                await self._wait_turn(ticket)
+            return self._submit(call, request, ticket)
+        except BaseException:
+            self._abandon(ticket)
+            raise
+
     async def __call__(self, request: BaseModel) -> BaseModel:
-        self.start()
         deadline = time.monotonic() + self.timeout
+        self.start()
         if self._closed:
             raise ServiceUnavailable("closed")
-        if not self._ready.is_set():
-            loaded = await asyncio.to_thread(self._ready.wait, self.timeout)
-            if not loaded:
+        if not self._ready.done():
+            try:
+                async with asyncio.timeout(deadline - time.monotonic()):
+                    await self._wait_ready()
+            except TimeoutError:
+                raise ServiceUnavailable("loading") from None
+            if time.monotonic() >= deadline:
                 raise ServiceUnavailable("loading")
         with self._state_lock:
             call = self._call
@@ -210,32 +377,11 @@ class BlockingBackend:
             raise ServiceUnavailable("closed")
         if call is None:
             raise ServiceUnavailable("load_failed")
-        abandoned = threading.Event()
-
-        def run() -> BaseModel:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not self._call_lock.acquire(timeout=remaining):
-                raise _Expired
-            try:
-                # Re-check after waiting in the queue: never start an expired
-                # call, or one whose resources were released by close().
-                if abandoned.is_set() or time.monotonic() >= deadline:
-                    raise _Expired
-                if self._closed:
-                    raise ServiceUnavailable("closed")
-                current_deadline.set(
-                    deadline
-                )  # remote calls bound their socket timeout
-                return call(request)
-            finally:
-                self._release()
-
         try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(run), max(deadline - time.monotonic(), 0.001)
-            )
+            async with asyncio.timeout(deadline - time.monotonic()):
+                result = await self._admit(call, request, deadline)
+                return await result
         except (TimeoutError, _Expired):
-            abandoned.set()
             raise ServiceTimeout from None
         except (ServiceUnavailable, ServiceTimeout, BackendError):
             raise
@@ -248,6 +394,68 @@ class BlockingBackend:
                 type(error).__name__,
             )
             raise BackendError from None
+
+    def _submit(
+        self,
+        call: Call,
+        request: BaseModel,
+        ticket: _Ticket,
+    ) -> _CallResult:
+        """Commit dispatch before a worker can claim the FIFO head."""
+        result = _CallResult(ticket)
+
+        def run() -> BaseModel:
+            # A stale job may still be dequeued after cancellation or even
+            # after submit() raised. It must neither call nor release anything.
+            with self._state_lock:
+                if ticket.phase is not _Phase.SUBMITTED or self._queue[0] is not ticket:
+                    raise _Expired
+                if self._closed:
+                    self._retire_locked(ticket, _Phase.ABANDONED)
+                    raise ServiceUnavailable("closed")
+                if ticket.expired():
+                    self._retire_locked(ticket, _Phase.ABANDONED)
+                    raise _Expired
+                if not self._call_lock.acquire(blocking=False):
+                    raise RuntimeError("Backend already in use")
+                ticket.phase = _Phase.RUNNING
+            try:
+                current_deadline.set(ticket.deadline)
+                return call(request)
+            finally:
+                try:
+                    self._release()
+                finally:
+                    with self._state_lock:
+                        self._retire_locked(ticket, _Phase.COMPLETED)
+
+        def finished(worker: asyncio.Future[BaseModel]) -> None:
+            # An executor can fail during initialization without ever calling
+            # run(). For a completed or already withdrawn ticket this is a no-op.
+            self._abandon(ticket)
+            if worker.cancelled():
+                result.cancel()
+                return
+            error = worker.exception()  # consume failures even after caller timeout
+            if result.cancelled():
+                return
+            if error is not None:
+                result.set_exception(error)
+            else:
+                result.set_result(worker.result())
+
+        loop = asyncio.get_running_loop()
+        # A thread pool can enqueue before raising on thread startup. Until
+        # submission succeeds the ticket is QUEUED and cannot be claimed.
+        with self._state_lock:
+            if self._closed:
+                raise ServiceUnavailable("closed")
+            if ticket.phase is not _Phase.QUEUED or ticket.expired():
+                raise _Expired
+            worker = loop.run_in_executor(None, contextvars.copy_context().run, run)
+            ticket.phase = _Phase.SUBMITTED
+        worker.add_done_callback(finished)
+        return result
 
 
 def _run_cleanup(name: str, cleanup: Callable[[], None]) -> None:
@@ -446,7 +654,41 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # urllib then raises HTTPError for the 3xx response
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+class _DeadlineHandler(urllib.request.HTTPSHandler, urllib.request.HTTPHandler):
+    """One request's deadline, including incremental headers and body reads."""
+
+    def __init__(self, deadline: float):
+        super().__init__()
+        self.deadline = deadline
+        self.timer: threading.Timer | None = None
+
+    def do_open(self, http_class, req, **kwargs):
+        # Keep urllib's proxy and TLS setup. Capture the connected socket before
+        # getresponse() transfers its ownership to the response stream.
+        handler = self
+
+        class Connection(http_class):
+            def connect(self):
+                super().connect()
+                handler.arm(self.sock)
+
+        return super().do_open(Connection, req, **kwargs)
+
+    def arm(self, sock: socket.socket) -> None:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        sock.settimeout(remaining)
+
+        def interrupt() -> None:
+            with suppress(OSError):  # The response may already have closed.
+                sock.shutdown(socket.SHUT_RDWR)
+
+        self.timer = threading.Timer(remaining, interrupt)
+        self.timer.daemon = True
+        self.timer.start()
+
+
 # Generous for five evidence cases; a larger answer is treated as a backend error.
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
@@ -456,9 +698,30 @@ class ResponseTooLarge(Exception):
 
 
 def _post(url: str, body: bytes, headers: dict[str, str], timeout: float) -> bytes:
+    deadline = time.monotonic() + timeout
+    if (tool_deadline := current_deadline.get()) is not None:
+        deadline = min(deadline, tool_deadline)
+    handler = _DeadlineHandler(deadline)
+    opener = urllib.request.build_opener(_NoRedirect, handler)
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with _OPENER.open(request, timeout=timeout) as response:
-        raw = response.read(MAX_RESPONSE_BYTES + 1)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    try:
+        with opener.open(request, timeout=remaining) as response:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+    except (OSError, http.client.HTTPException) as error:
+        if time.monotonic() >= deadline:
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            raise TimeoutError from None
+        raise
+    finally:
+        if handler.timer is not None:
+            handler.timer.cancel()
+    # Shutdown may also surface as EOF rather than a socket exception.
+    if time.monotonic() >= deadline:
+        raise TimeoutError
     if len(raw) > MAX_RESPONSE_BYTES:
         raise ResponseTooLarge
     return raw
@@ -513,8 +776,8 @@ def remote_loader(
         raise ValueError(f"{token_env} contains spaces or non-printable characters")
 
     def call(request: BaseModel) -> BaseModel:
-        # Never wait past the tool deadline: an abandoned remote call would
-        # otherwise keep the backend busy for a whole extra timeout.
+        # Include serialization in the tool's remaining budget.
+        body = json.dumps(request.model_dump(mode="json")).encode("utf-8")
         deadline = current_deadline.get()
         socket_timeout = (
             timeout if deadline is None else min(timeout, deadline - time.monotonic())
@@ -526,7 +789,6 @@ def remote_loader(
             "Authorization": f"Bearer {token}",
             "X-Request-ID": current_request_id.get(),
         }
-        body = json.dumps(request.model_dump(mode="json")).encode("utf-8")
         try:
             raw = post(url, body, headers, socket_timeout)
         except TimeoutError:

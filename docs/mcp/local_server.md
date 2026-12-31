@@ -163,16 +163,27 @@ uv run --no-sync python -m asshole_ai_detector.mcp.server \
   or `cuda:N`; `auto` is resolved by each loader, so the classifier, embedder and reranker all accept it.
 
 Models and the index load **in the background** after the server starts, so discovery answers at once. A call
-made while a backend is still loading waits within its timeout and then returns `service_unavailable` with the
-message that the backend is still loading. A backend that fails to load returns `service_unavailable` for every
-call; the server log gives the error type and message (loading never sees request data). Calls to one backend
-run one at a time; a call that is still waiting for the backend when its timeout passes returns `timeout` and is
-never started afterwards. A call that is already running cannot be interrupted inside the model: it finishes in
-the background and its result is discarded.
+that times out during loading returns `service_unavailable` with a loading message. Each caller waits on its
+own event loop for the same loader to finish. Cancelling one caller leaves the loader and other callers
+unaffected. If loading fails, every call returns `service_unavailable` and the server logs the error type
+and message. Loading never sees request data.
 
-On shutdown each backend is closed once and later calls return `service_unavailable`. Resources are never
-released under a running call: the server waits up to 30 s for it, and if it is still running the call
-releases them itself when it finishes. Calls still waiting for the backend do not start. A backend still
+Each backend has one first-in, first-out queue shared across event loops. Only the first call submits work
+to an executor. A call that expires while waiting returns `timeout`. Cancellation withdraws a waiting call
+immediately, even when the executor has accepted the job but has yet to start it. A failed submission or
+executor startup also frees the turn. A worker that later picks up abandoned work skips it.
+
+Each waiting caller uses its own event loop to recheck earlier deadlines. If the first caller's loop
+pauses before its worker starts, a waiting caller can retire the expired turn and wake the next eligible
+caller. No new request is needed to restart the queue.
+
+The worker checks the deadline and claims the turn under the same lock used for cancellation. After that
+claim, cancellation cannot safely stop synchronous inference. The worker retains exclusive access through
+cleanup and releases it even if the caller's loop has closed. The server discards abandoned results.
+
+Shutdown and partial startup failure both close each backend once. Later calls return `service_unavailable`.
+The server waits up to 30 s for an active call to finish. If it is still running, the worker
+releases the resources when it finishes. Calls still waiting for the backend do not start. A backend still
 loading releases its resources as soon as loading finishes.
 
 ### Remote inference adapter (ARCH-02 Section 8)
@@ -188,8 +199,9 @@ The adapter sends `POST {base_url}/tools/{tool_name}` with the tool input as JSO
 $MCP_REMOTE_TOKEN` (`--remote-token-env` names another variable) and `X-Request-ID`. The response must be the
 tool's output contract as JSON; it is validated before it is returned. HTTPS is required (plain HTTP only for
 `localhost`). HTTP 502/503/504 and connection errors become `service_unavailable` (remote unreachable); a remote
-that does not answer in time becomes `timeout` (the socket timeout never exceeds the time left for the call, so
-an abandoned request does not keep the backend busy); other HTTP errors, broken or invalid responses and
+that does not answer in time becomes `timeout`. At the absolute deadline the adapter requests shutdown of the
+connected socket, including during incremental header or body reads. Blocking operations such as DNS resolution
+or connection setup may still delay worker release. Other HTTP errors, broken or invalid responses and
 answers over 16 MiB become `backend_error`. The token must be printable ASCII without spaces. Redirects are never followed (a 3xx answer is a
 `backend_error`), so the token only goes to the configured host. The URL must not contain credentials, a query
 or a fragment. No remote service is deployed yet: the Colab side and its feasibility check remain the ARCH-02
@@ -267,8 +279,10 @@ remote backend, the Week 11 binding guard, and shutdown during loading or a runn
 `tests/unit/test_mcp_review_round2.py` covers the second review: `--device auto` for every loader, remote socket
 timeouts reported as `timeout` and bounded by the call deadline, `available_tools()` errors, errors raised inside
 `async with` (real stdio subprocess), cleanup deferred while a call outlasts shutdown, queued calls after shutdown,
-and configuration errors (exit code 2). They use synthetic services and local `127.0.0.1` HTTP servers only: no
-model downloads, index, external network or GPU.
+and configuration errors (exit code 2). It also covers cancellation in the queue, slow HTTP headers and bodies,
+executor saturation during loading, cross-loop handoff, discarded executor jobs, thread and executor startup
+failures, and partial backend startup. These tests use synthetic services and local
+`127.0.0.1` HTTP servers without model downloads, an index, external network access or a GPU.
 
 ## Verification
 

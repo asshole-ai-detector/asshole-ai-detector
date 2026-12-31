@@ -439,9 +439,9 @@ def main() -> int:
         # Configuration messages name options or files, never secret values.
         print(f"MCP server configuration error: {error}", file=sys.stderr)
         return 2
-    for backend in backends.values():
-        backend.start()  # load models in the background; discovery works meanwhile
     try:
+        for backend in backends.values():
+            backend.start()  # load models in the background; discovery works meanwhile
         asyncio.run(serve(demo=args.demo, services=services))
     except KeyboardInterrupt:
         return 0
