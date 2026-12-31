@@ -15,6 +15,8 @@ from asshole_ai_detector.ui.baseline_backend import MAX_SCENARIO_CHARS, InvalidS
 from asshole_ai_detector.ui.mcp_backend import (
     MCPAnalysisBackend,
     MCPAnalysisError,
+    MCPUnavailable,
+    build_local_mcp_backend,
 )
 
 STORY = "Private synthetic scenario CANARY-314"
@@ -160,6 +162,7 @@ def test_invalid_input_never_opens_session(scenario):
     ("failure", "expected"),
     [
         (ToolFailure("service_unavailable"), MCPAnalysisError.UNAVAILABLE),
+        (ToolFailure("connection_error"), MCPAnalysisError.UNAVAILABLE),
         (ToolFailure("invalid_output"), MCPAnalysisError.INVALID_OUTPUT),
         (ToolFailure("timeout"), MCPAnalysisError.TIMEOUT),
         (ToolFailure("client_timeout"), MCPAnalysisError.TIMEOUT),
@@ -397,3 +400,8 @@ def test_untrusted_error_metadata_is_isolated(component):
 def test_invalid_deadlines_are_rejected(limit):
     with pytest.raises(ValueError):
         MCPAnalysisBackend(FakeClient().session, tool_timeout=limit)
+
+
+def test_local_backend_is_explicitly_unavailable_before_mcp02():
+    with pytest.raises(MCPUnavailable, match="not available"):
+        build_local_mcp_backend()

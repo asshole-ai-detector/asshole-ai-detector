@@ -1,7 +1,8 @@
-"""UI-02 Streamlit app: UI-01 mocks plus an optional real LLM-01 baseline.
+"""Streamlit app: UI-01 mocks plus optional UI-02 baseline and UI-03 MCP modes.
 
 Mock mode is always available. To offer the direct baseline on a compatible
 CUDA host, set AITA_UI_ENABLE_BASELINE=1 and install the ui + llm groups.
+To offer the MCP classifier and retrieval tools, set AITA_UI_ENABLE_MCP=1.
 Only the mock path presents AssessmentResult/agent uncertainty tiers.
 """
 
@@ -11,7 +12,12 @@ import streamlit as st
 
 from asshole_ai_detector.llm.baseline import BaselineVerdict
 from asshole_ai_detector.schemas.result import AssessmentResult
-from asshole_ai_detector.ui import baseline_backend
+from asshole_ai_detector.schemas.tools import (
+    ClassifyVerdictOutput,
+    RetrievedCaseEvidence,
+    RetrieveSimilarCasesOutput,
+)
+from asshole_ai_detector.ui import baseline_backend, mcp_backend, mcp_presentation
 from asshole_ai_detector.ui.mock_assessments import (
     MOCK_ASSESSMENTS,
     AssessmentBackend,
@@ -35,6 +41,7 @@ MOCK_LABELS = {
 }
 MOCK_MODE = "Mock demonstration"
 BASELINE_MODE = "Direct LLM baseline"
+MCP_MODE = "MCP classifier + retrieval"
 
 # Session-only data: never saved in files or logged.
 SCENARIO = "scenario"
@@ -71,6 +78,8 @@ def render_sidebar() -> tuple[str, AssessmentBackend | None]:
         choices = [MOCK_MODE]
         if os.environ.get("AITA_UI_ENABLE_BASELINE") == "1":
             choices.append(BASELINE_MODE)
+        if os.environ.get("AITA_UI_ENABLE_MCP") == "1":
+            choices.append(MCP_MODE)
         mode = st.radio("Mode", options=choices, key="ui02_mode")
         if mode == MOCK_MODE:
             st.caption(
@@ -84,6 +93,12 @@ def render_sidebar() -> tuple[str, AssessmentBackend | None]:
                 key="mock_key",
             )
             backend: AssessmentBackend | None = MockAssessmentBackend(key)
+        elif mode == MCP_MODE:
+            st.caption(
+                "Live classifier probabilities and similar past cases from the "
+                "MCP tools. Evidence only: no final verdict or uncertainty tier."
+            )
+            backend = None
         else:
             st.caption(
                 "Preliminary model-generated response from the direct LLM-01 "
@@ -106,7 +121,12 @@ def _assess(scenario: str, mode: str, mock: AssessmentBackend | None) -> None:
         if mode == MOCK_MODE:
             if mock is None:
                 raise RuntimeError("Mock backend was not configured")
-            result: AssessmentResult | BaselineVerdict = mock.assess(story)
+            result: (
+                AssessmentResult | BaselineVerdict | mcp_backend.MCPAnalysisResult
+            ) = mock.assess(story)
+        elif mode == MCP_MODE:
+            with st.spinner("Running the classifier and retrieval tools..."):
+                result = mcp_backend.build_local_mcp_backend().analyze(story)
         else:
             with st.spinner("Running the direct LLM baseline..."):
                 result = _cached_baseline_backend().assess(story)
@@ -200,6 +220,115 @@ def render_preliminary_result(result: BaselineVerdict) -> None:
     )
 
 
+def _distribution_text(rows: mcp_presentation.ProbabilityRows) -> str:
+    return " · ".join(
+        f"{label} {mcp_presentation.format_probability(value)}" for label, value in rows
+    )
+
+
+def _render_metric_rows(rows: mcp_presentation.MetricRows) -> None:
+    st.markdown("\n".join(f"- **{name}:** {value}" for name, value in rows))
+
+
+def render_classifier(
+    result: ClassifyVerdictOutput | mcp_backend.MCPAnalysisError,
+) -> None:
+    st.subheader("Classifier probabilities")
+    if isinstance(result, mcp_backend.MCPAnalysisError):
+        st.error(f"Classifier: {result.value}")
+        return
+    rows = mcp_presentation.classifier_probability_rows(result)
+    for column, (label, value) in zip(st.columns(len(rows)), rows, strict=True):
+        column.metric(
+            f"{label} ({VERDICT_STYLES[label].label})",
+            mcp_presentation.format_probability(value),
+        )
+    _render_metric_rows(
+        (
+            ("Top-two margin", mcp_presentation.format_margin(result)),
+            ("Entropy", mcp_presentation.format_entropy(result)),
+        )
+    )
+    st.caption(
+        "Calibrated over five classes, including INFO, so the four values above "
+        "may not add up to 100%. Margin and entropy also include INFO."
+    )
+    st.markdown("**Clarification signal (not a verdict)**")
+    info = mcp_presentation.format_probability(
+        mcp_presentation.clarification_probability(result)
+    )
+    if result.predicted_class == "INFO":
+        st.warning(
+            f"INFO probability: {info}. This is the strongest classifier signal: "
+            "the story may be missing important information."
+        )
+    else:
+        st.write(f"INFO probability: {info}")
+
+
+def render_case(number: int, case: RetrievedCaseEvidence) -> None:
+    # Expander labels parse Markdown, so Reddit text stays inside as plain text.
+    score = mcp_presentation.format_score(case.reranker_score)
+    with st.expander(f"Case {number} (relevance {score})"):
+        st.text(case.title)
+        _render_metric_rows(mcp_presentation.case_metrics(case))
+        rows = mcp_presentation.distribution_rows(
+            case.derived_fields.verdict_distribution
+        )
+        st.caption(f"Community verdicts: {_distribution_text(rows)}")
+        st.text(case.text)
+        st.link_button("Open source post", str(case.url))
+        for comment in mcp_presentation.displayed_comments(case):
+            st.text(f"[{comment.verdict}] {comment.comment_id}\n{comment.text}")
+
+
+def render_retrieval(
+    result: RetrieveSimilarCasesOutput | mcp_backend.MCPAnalysisError, weak_below: float
+) -> None:
+    st.subheader("Similar past cases")
+    if isinstance(result, mcp_backend.MCPAnalysisError):
+        st.error(f"Retrieval: {result.value}")
+        return
+    warning = mcp_presentation.retrieval_warning(result, weak_below=weak_below)
+    if warning:
+        st.warning(warning)
+    _render_metric_rows(mcp_presentation.retrieval_metrics(result))
+    rows = mcp_presentation.distribution_rows(result.neighbor_verdict_distribution)
+    st.markdown(
+        "**Neighbor verdict distribution:** "
+        + (mcp_presentation.UNAVAILABLE if rows is None else _distribution_text(rows))
+    )
+    cases = mcp_presentation.displayed_cases(result)
+    if cases:
+        st.caption(
+            "The statistics cover all neighbors considered. The cases below are a "
+            "verdict-balanced selection, so their mix does not show a majority."
+        )
+    for number, case in enumerate(cases, start=1):
+        render_case(number, case)
+
+
+def render_mcp_result(result: mcp_backend.MCPAnalysisResult) -> None:
+    """Show each tool's own outcome; never derive a verdict or uncertainty tier."""
+    st.info(
+        "Classifier and retrieval evidence only. This is not a final assessment: "
+        "no counter-perspectives, bias checks or uncertainty tier were generated."
+    )
+    st.caption(
+        "Your story was sent as written. Neutralization is not available yet, so "
+        "one-sided wording can affect these results."
+    )
+    try:
+        weak_below = mcp_backend.weak_evidence_threshold()
+    except mcp_backend.MCPUnavailable as error:
+        st.error(str(error))
+        return
+    render_classifier(result.classifier)
+    render_retrieval(result.retrieval, weak_below)
+    if result.session_error is not None:
+        st.warning(result.session_error.value)
+
+
 def render_clarification(backend: AssessmentBackend, result: AssessmentResult) -> None:
     """One clarification round with up to three questions (UI-01 mock only)."""
     st.subheader("A few questions first")
@@ -237,6 +366,16 @@ def render_result(mode: str, mock: AssessmentBackend | None) -> None:
     if isinstance(result, BaselineVerdict):
         render_preliminary_result(result)
         return
+    if isinstance(result, mcp_backend.MCPAnalysisResult):
+        render_mcp_result(result)
+        failed = any(
+            isinstance(outcome, mcp_backend.MCPAnalysisError)
+            for outcome in (result.classifier, result.retrieval)
+        )
+        if failed and st.button("Retry assessment"):
+            _assess(st.session_state.get(SCENARIO, ""), mode, mock)
+            st.rerun()
+        return
     if not isinstance(result, AssessmentResult) or mock is None:
         st.error("The assessment result has an unexpected format.")
         return
@@ -257,7 +396,8 @@ def main() -> None:
     st.write(
         "Describe an interpersonal conflict. Mock mode demonstrates the "
         "planned agent interface; the optional direct baseline provides a "
-        "preliminary model-generated verdict."
+        "preliminary model-generated verdict, and the optional MCP mode shows "
+        "classifier and retrieval evidence."
     )
     mode, mock = render_sidebar()
     render_scenario_form(mode, mock)

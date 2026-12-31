@@ -30,8 +30,8 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
-      - name: Install project and index dependencies
-        run: uv sync --frozen --group index
+      - name: Install project, index and UI dependencies
+        run: uv sync --frozen --group index --group ui
 
       - name: Lint
         run: uv run --no-sync ruff check .

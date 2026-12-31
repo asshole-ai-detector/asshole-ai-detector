@@ -69,11 +69,24 @@ def retrieval_metrics(result: RetrieveSimilarCasesOutput) -> MetricRows:
     )
 
 
-def retrieval_warning(result: RetrieveSimilarCasesOutput) -> str | None:
+def retrieval_warning(
+    result: RetrieveSimilarCasesOutput, *, weak_below: Probability
+) -> str | None:
+    """Flag missing or weak evidence (Milestone 2, Sections 3.5 and 4.1).
+
+    ``weak_below`` is the configured retrieval threshold, compared with the best
+    reranker score exactly as the retrieval retry rule does.
+    """
     if not result.retrieved_cases:
         return "No precedent cases are available. Missing evidence does not imply agreement."
     if result.retrieval_confidence == 0:
         return "Weak evidence. Retrieval confidence is zero."
+    if result.best_reranker_score < weak_below:
+        return (
+            "Weak evidence. The best relevance score "
+            f"({format_score(result.best_reranker_score)}) is below the retrieval "
+            f"threshold ({format_score(weak_below)}). Do not read it as agreement."
+        )
     if (
         result.neighbor_verdict_distribution is None
         or result.retrieval_disagreement is None

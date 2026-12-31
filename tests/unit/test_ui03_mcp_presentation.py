@@ -126,7 +126,7 @@ def test_neighbor_pool_and_displayed_cases_remain_distinct(retried):
         "Relevance score": "0.71",
         "Community consensus": "DISPUTED",
     }
-    assert view.retrieval_warning(result) is None
+    assert view.retrieval_warning(result, weak_below=0.5) is None
 
 
 def test_case_limit_preserves_supplied_order_and_original_pool():
@@ -159,7 +159,7 @@ def test_empty_retrieval_distinguishes_zero_from_unavailable():
         retrieval_confidence=0, best_reranker_score=0, neighbors_considered=0
     )
     assert view.displayed_cases(result) == ()
-    assert "No precedent cases" in view.retrieval_warning(result)
+    assert "No precedent cases" in view.retrieval_warning(result, weak_below=0.5)
     assert view.distribution_rows(result.neighbor_verdict_distribution) is None
     metrics = dict(view.retrieval_metrics(result))
     assert metrics["Retrieval confidence"] == metrics["Best relevance score"] == "0"
@@ -168,7 +168,7 @@ def test_empty_retrieval_distinguishes_zero_from_unavailable():
     )
 
 
-@pytest.mark.parametrize("score", [0.0, 0.01])
+@pytest.mark.parametrize("score", [0.0, 0.7])
 def test_zero_confidence_and_missing_statistics_have_distinct_warnings(score):
     result = RetrieveSimilarCasesOutput(
         retrieved_cases=[make_case("sample", score)],
@@ -177,7 +177,7 @@ def test_zero_confidence_and_missing_statistics_have_distinct_warnings(score):
         neighbors_considered=1,
         disputed_share=1,
     )
-    warning = view.retrieval_warning(result)
+    warning = view.retrieval_warning(result, weak_below=0.5)
     assert (
         "confidence is zero" if score == 0 else "statistics are unavailable"
     ) in warning
@@ -186,7 +186,7 @@ def test_zero_confidence_and_missing_statistics_have_distinct_warnings(score):
 
 
 @pytest.mark.parametrize("confidence", [1e-8, 0.01, 0.49, 0.5, 0.99])
-def test_positive_confidence_has_no_cutoff_and_zero_statistics_are_valid(confidence):
+def test_best_score_below_threshold_is_weak_and_zero_statistics_are_valid(confidence):
     case = RetrievedCaseEvidence(
         post_id="case1",
         title="Synthetic case",
@@ -220,4 +220,22 @@ def test_positive_confidence_has_no_cutoff_and_zero_statistics_are_valid(confide
     assert metrics["Retrieval disagreement"] == "0"
     assert dict(view.case_metrics(case))["Community consensus"] == "NAH"
     assert len(view.displayed_comments(case)) == 1
-    assert view.retrieval_warning(result) is None
+    warning = view.retrieval_warning(result, weak_below=0.5)
+    if confidence < 0.5:
+        assert "Weak evidence" in warning and "threshold (0.5)" in warning
+    else:
+        assert warning is None
+
+
+def test_weak_evidence_uses_best_score_not_mean_confidence():
+    result = RetrieveSimilarCasesOutput(
+        retrieved_cases=[make_case("sample", 0.6)],
+        neighbors_considered=5,
+        retrieval_confidence=0.3,
+        best_reranker_score=0.6,
+        neighbor_verdict_distribution={"NTA": 1, "YTA": 0, "ESH": 0, "NAH": 0},
+        retrieval_disagreement=0,
+        disputed_share=1,
+    )
+    assert view.retrieval_warning(result, weak_below=0.5) is None
+    assert "Weak evidence" in view.retrieval_warning(result, weak_below=0.61)

@@ -8,13 +8,15 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
+import yaml
 from pydantic import BaseModel, ValidationError
 
+from asshole_ai_detector.rag.retrieval import RetrievalConfig
 from asshole_ai_detector.schemas.tools import (
     ClassifyVerdictOutput,
     RetrieveSimilarCasesOutput,
 )
-from asshole_ai_detector.ui.baseline_backend import validate_scenario
+from asshole_ai_detector.ui.baseline_backend import BaselineUIError, validate_scenario
 
 
 class MCPClient(Protocol):
@@ -26,6 +28,10 @@ class MCPClient(Protocol):
 
 
 type ClientFactory = Callable[[], AbstractAsyncContextManager[MCPClient]]
+
+
+class MCPUnavailable(BaselineUIError):
+    """MCP mode is not configured in this runtime. The message is safe to show."""
 
 
 class MCPAnalysisError(StrEnum):
@@ -81,7 +87,9 @@ async def _call[T: BaseModel](
             code = None
         if code in ("timeout", "client_timeout"):
             return MCPAnalysisError.TIMEOUT
-        if code == "service_unavailable" or isinstance(error, ConnectionError):
+        if code in ("service_unavailable", "connection_error") or isinstance(
+            error, ConnectionError
+        ):
             return MCPAnalysisError.UNAVAILABLE
         if code == "invalid_output":
             return MCPAnalysisError.INVALID_OUTPUT
@@ -196,3 +204,23 @@ class MCPAnalysisBackend:
         return result or MCPAnalysisResult(
             MCPAnalysisError.FAILED, MCPAnalysisError.FAILED
         )
+
+
+def weak_evidence_threshold() -> float:
+    """The configured retrieval threshold, never a separate UI value."""
+    try:
+        return RetrievalConfig.from_yaml().rerank_retry_threshold
+    except (OSError, AttributeError, TypeError, ValueError, yaml.YAMLError) as error:
+        raise MCPUnavailable("The retrieval configuration is invalid.") from error
+
+
+def build_local_mcp_backend() -> MCPAnalysisBackend:
+    """Build the backend for the local MCP server. Tests replace this factory.
+
+    The live client arrives with MCP-02 (PR #69). Until then MCP mode reports
+    that it is unavailable and never substitutes synthetic results.
+    """
+    raise MCPUnavailable(
+        "The MCP analysis tools are not available in this version of the app. "
+        "Mock mode is still available."
+    )
