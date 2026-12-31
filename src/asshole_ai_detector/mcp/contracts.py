@@ -55,3 +55,10 @@ PRODUCTION_TOOLS = (
     ),
 )
 PRODUCTION_BY_NAME = MappingProxyType({tool.name: tool for tool in PRODUCTION_TOOLS})
+
+# MCP-02 binds only these; the other four are Week 11 agent tools. Offline index
+# ingestion is deliberately not an MCP tool.
+LIVE_TOOLS = ("classify_verdict", "retrieve_similar_cases")
+WEEK11_TOOLS = tuple(
+    tool.name for tool in PRODUCTION_TOOLS if tool.name not in LIVE_TOOLS
+)
