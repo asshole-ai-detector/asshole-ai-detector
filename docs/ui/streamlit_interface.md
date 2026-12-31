@@ -88,12 +88,14 @@ Each submission opens one MCP session and calls `classify_verdict`, then
 - **Weak evidence:** a warning appears when no cases are returned, confidence is
   zero, neighbor statistics are missing, or `best_reranker_score` is below
   `rag.rerank_retry_threshold` in `configs/default.yaml`. That threshold (0.5) is
-  still preliminary.
+  still preliminary. If it is missing or invalid, the retrieval section shows an
+  error and no default is used. Both tools' results stay visible, with a retry.
+  After the file is fixed, the next page update applies the check without new calls.
 
 The mode shows evidence only. It gives no final verdict, counter-perspectives, bias
 checks or uncertainty tier. The tools expect a neutralized narrative, but
-neutralization is planned for Week 11, so the story is sent as written and the UI
-says so.
+neutralization is planned for Week 11, so the story is sent as written. A notice
+above the form says so before anything is submitted.
 
 The tools fail independently: if one fails, the other's result is still shown.
 **Retry assessment** runs both again. Error messages are fixed texts without

@@ -8,15 +8,17 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("streamlit")
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
+from asshole_ai_detector.llm.baseline import BaselineVerdict
 from asshole_ai_detector.schemas.case import AITAComment, DerivedFields
 from asshole_ai_detector.schemas.tools import (
     ClassifyVerdictOutput,
     RetrievedCaseEvidence,
     RetrieveSimilarCasesOutput,
 )
-from asshole_ai_detector.ui import mcp_backend
+from asshole_ai_detector.ui import baseline_backend, mcp_backend
 
 APP_PATH = Path(__file__).resolve().parents[2] / "apps" / "streamlit_app.py"
 MCP_MODE = "MCP classifier + retrieval"
@@ -151,6 +153,10 @@ def output_text(app):
     )  # fmt: skip
 
 
+def neutralization_notices(app):
+    return [i.value for i in app.info if "without neutralization" in i.value]
+
+
 def button_labels(app):
     return [button.label for button in app.button]
 
@@ -171,9 +177,10 @@ def test_success_renders_both_tools_without_agent_output(monkeypatch):
         "**Retrieval confidence:** 0.8", "**Disputed share:** 40.0%",
         "**Retrieval disagreement:** 0.5", "NTA 50.0% · YTA 50.0%",
         "NTA 50.0% · YTA 30.0% · ESH 20.0% · NAH 0.0%",
-        "not a final assessment", "sent as written",
+        "not a final assessment",
     ):  # fmt: skip
         assert expected in text
+    assert len(neutralization_notices(app)) == 1
     assert len(app.expander) == 5
     for rank in (1, 4, 2):
         assert f"case5#{rank}" in values(app.text)
@@ -285,13 +292,103 @@ def test_mode_is_hidden_without_flag(monkeypatch):
     assert app.radio(key="ui02_mode").options == ["Mock demonstration"]
 
 
-def test_unconfigured_backend_shows_error_without_fallback(monkeypatch):
-    def unavailable():
-        raise mcp_backend.MCPUnavailable("MCP is not configured.")
+def test_production_backend_shows_notice_then_error_without_fallback(monkeypatch):
+    # No fake here: this is the factory that production uses.
+    monkeypatch.setenv("AITA_UI_ENABLE_MCP", "1")
+    app = AppTest.from_file(str(APP_PATH)).run()
+    assert not neutralization_notices(app)  # mock mode sends nothing
+    app.radio(key="ui02_mode").set_value(MCP_MODE).run()
+    assert len(neutralization_notices(app)) == 1
+    assert "no final verdict" in values(app.caption)
 
-    app, _ = open_mcp(monkeypatch)
-    monkeypatch.setattr(mcp_backend, "build_local_mcp_backend", unavailable)
     submit(app)
-    assert app.error[0].value == "MCP is not configured."
+    assert len(app.error) == 1
+    assert "MCP analysis tools are not available" in app.error[0].value
+    assert len(neutralization_notices(app)) == 1
     assert not app.metric and not app.expander
     assert "Retry assessment" in button_labels(app)
+
+
+def test_invalid_threshold_keeps_both_results_and_can_retry(monkeypatch, tmp_path):
+    config = tmp_path / "config.yaml"
+    config.write_text("rag: {}", encoding="utf-8")
+    read_threshold = mcp_backend.weak_evidence_threshold
+    monkeypatch.setattr(
+        mcp_backend, "weak_evidence_threshold", lambda: read_threshold(config)
+    )
+    app, client = open_mcp(monkeypatch, retrieval=evidence(0.3))
+    submit(app)
+    assert len(app.error) == 1
+    assert app.error[0].value.startswith("Retrieval: The retrieval threshold")
+    assert len(app.metric) == 4 and len(app.expander) == 5
+    assert "below the retrieval threshold" not in output_text(app)
+
+    click(app, "Retry assessment")
+    assert not app.exception and len(app.error) == 1
+    assert client.calls[2:] == client.calls[:2] and len(client.calls) == 4
+
+    # Once the file is fixed, the results already shown are checked without new calls.
+    config.write_text("rag: {rerank_retry_threshold: 0.5}", encoding="utf-8")
+    app.run()
+    assert not app.exception and not app.error
+    assert len(client.calls) == 4
+    assert "below the retrieval threshold (0.5)" in app.warning[0].value
+    assert "Retry assessment" not in button_labels(app)
+
+
+def test_invalid_threshold_does_not_mask_tool_errors(monkeypatch, tmp_path):
+    read_threshold = mcp_backend.weak_evidence_threshold
+    monkeypatch.setattr(
+        mcp_backend,
+        "weak_evidence_threshold",
+        lambda: read_threshold(tmp_path / "missing.yaml"),
+    )
+    app, client = open_mcp(monkeypatch, classifier=ToolFailure("timeout"))
+    submit(app)
+    assert [error.value.split(":")[0] for error in app.error] == [
+        "Classifier",
+        "Retrieval",
+    ]
+    assert len(app.expander) == 5
+
+    client.classifier = classification()
+    client.retrieval = ToolFailure("timeout")
+    submit(app)
+    assert [error.value for error in app.error] == [
+        f"Retrieval: {mcp_backend.MCPAnalysisError.TIMEOUT.value}"
+    ]
+    assert app.metric
+
+
+@pytest.mark.parametrize("malformed", ["classifier", "retrieval"])
+def test_malformed_response_is_redacted_and_isolated(monkeypatch, malformed):
+    app, _ = open_mcp(monkeypatch, **{malformed: {"unexpected": SECRET}})
+    submit(app)
+    assert len(app.error) == 1 and "invalid result" in app.error[0].value
+    assert bool(app.metric) == (malformed == "retrieval")
+    assert bool(app.expander) == (malformed == "classifier")
+    assert SECRET not in output_text(app)
+
+
+def test_switching_between_mcp_and_baseline_shows_no_stale_result(monkeypatch):
+    class BaselineStub:
+        def assess(self, scenario):
+            return BaselineVerdict(verdict="ESH", explanation="Baseline explanation.")
+
+    monkeypatch.setenv("AITA_UI_ENABLE_BASELINE", "1")
+    monkeypatch.setattr(baseline_backend, "build_local_baseline_backend", BaselineStub)
+    st.cache_resource.clear()
+    app, client = open_mcp(monkeypatch)
+    submit(app)
+    assert app.metric
+
+    app.radio(key="ui02_mode").set_value("Direct LLM baseline").run()
+    assert not app.metric and not app.expander and not neutralization_notices(app)
+    submit(app)
+    assert "Baseline explanation." in output_text(app)
+    assert len(client.calls) == 2
+
+    app.radio(key="ui02_mode").set_value(MCP_MODE).run()
+    assert not app.exception and not app.metric
+    assert "Baseline explanation." not in output_text(app)
+    st.cache_resource.clear()

@@ -143,6 +143,11 @@ def _assess(scenario: str, mode: str, mock: AssessmentBackend | None) -> None:
 
 
 def render_scenario_form(mode: str, mock: AssessmentBackend | None) -> None:
+    if mode == MCP_MODE:
+        st.info(
+            "Your story is sent to the tools as written, without neutralization, so "
+            "one-sided wording can affect the results."
+        )
     with st.form("scenario_form"):
         scenario = st.text_area(
             "Describe the conflict",
@@ -283,12 +288,18 @@ def render_case(number: int, case: RetrievedCaseEvidence) -> None:
 
 
 def render_retrieval(
-    result: RetrieveSimilarCasesOutput | mcp_backend.MCPAnalysisError, weak_below: float
-) -> None:
+    result: RetrieveSimilarCasesOutput | mcp_backend.MCPAnalysisError,
+) -> bool:
+    """Return False when the tool failed or its evidence could not be checked."""
     st.subheader("Similar past cases")
     if isinstance(result, mcp_backend.MCPAnalysisError):
         st.error(f"Retrieval: {result.value}")
-        return
+        return False
+    weak_below: float | None = None
+    try:
+        weak_below = mcp_backend.weak_evidence_threshold()
+    except mcp_backend.MCPUnavailable as error:
+        st.error(f"Retrieval: {error}")
     warning = mcp_presentation.retrieval_warning(result, weak_below=weak_below)
     if warning:
         st.warning(warning)
@@ -306,27 +317,24 @@ def render_retrieval(
         )
     for number, case in enumerate(cases, start=1):
         render_case(number, case)
+    return weak_below is not None
 
 
-def render_mcp_result(result: mcp_backend.MCPAnalysisResult) -> None:
-    """Show each tool's own outcome; never derive a verdict or uncertainty tier."""
+def render_mcp_result(result: mcp_backend.MCPAnalysisResult) -> bool:
+    """Show each tool's own outcome; never derive a verdict or uncertainty tier.
+
+    Returns False when either section is incomplete and a retry should be offered.
+    """
     st.info(
         "Classifier and retrieval evidence only. This is not a final assessment: "
         "no counter-perspectives, bias checks or uncertainty tier were generated."
     )
-    st.caption(
-        "Your story was sent as written. Neutralization is not available yet, so "
-        "one-sided wording can affect these results."
-    )
-    try:
-        weak_below = mcp_backend.weak_evidence_threshold()
-    except mcp_backend.MCPUnavailable as error:
-        st.error(str(error))
-        return
     render_classifier(result.classifier)
-    render_retrieval(result.retrieval, weak_below)
+    retrieval_complete = render_retrieval(result.retrieval)
     if result.session_error is not None:
         st.warning(result.session_error.value)
+    classifier_failed = isinstance(result.classifier, mcp_backend.MCPAnalysisError)
+    return retrieval_complete and not classifier_failed
 
 
 def render_clarification(backend: AssessmentBackend, result: AssessmentResult) -> None:
@@ -367,12 +375,8 @@ def render_result(mode: str, mock: AssessmentBackend | None) -> None:
         render_preliminary_result(result)
         return
     if isinstance(result, mcp_backend.MCPAnalysisResult):
-        render_mcp_result(result)
-        failed = any(
-            isinstance(outcome, mcp_backend.MCPAnalysisError)
-            for outcome in (result.classifier, result.retrieval)
-        )
-        if failed and st.button("Retry assessment"):
+        complete = render_mcp_result(result)
+        if not complete and st.button("Retry assessment"):
             _assess(st.session_state.get(SCENARIO, ""), mode, mock)
             st.rerun()
         return

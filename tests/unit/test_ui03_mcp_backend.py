@@ -17,6 +17,7 @@ from asshole_ai_detector.ui.mcp_backend import (
     MCPAnalysisError,
     MCPUnavailable,
     build_local_mcp_backend,
+    weak_evidence_threshold,
 )
 
 STORY = "Private synthetic scenario CANARY-314"
@@ -405,3 +406,38 @@ def test_invalid_deadlines_are_rejected(limit):
 def test_local_backend_is_explicitly_unavailable_before_mcp02():
     with pytest.raises(MCPUnavailable, match="not available"):
         build_local_mcp_backend()
+
+
+def test_threshold_is_read_from_the_configuration(tmp_path):
+    config = tmp_path / "config.yaml"
+    config.write_text("rag:\n  rerank_retry_threshold: 0.37\n", encoding="utf-8")
+    assert weak_evidence_threshold(config) == 0.37
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,  # no file
+        "",
+        "rag:",
+        "rag: {}",  # a missing key must not become RetrievalConfig's default
+        "rag: {rerank_retry_threshold: null}",
+        "rag: {rerank_retry_threshold: true}",
+        "rag: {rerank_retry_threshold: high}",
+        "rag: {rerank_retry_threshold: 1.5}",
+        "rag: [unclosed",
+    ],
+)
+def test_missing_or_invalid_threshold_never_uses_a_default(tmp_path, content):
+    config = tmp_path / "config.yaml"
+    if content is not None:
+        config.write_text(content, encoding="utf-8")
+    with pytest.raises(MCPUnavailable, match="missing or invalid"):
+        weak_evidence_threshold(config)
+
+
+def test_oversized_threshold_is_reported_as_invalid(tmp_path):
+    config = tmp_path / "config.yaml"
+    config.write_text(f"rag: {{rerank_retry_threshold: {'9' * 400}}}", encoding="utf-8")
+    with pytest.raises(MCPUnavailable, match="missing or invalid"):
+        weak_evidence_threshold(config)

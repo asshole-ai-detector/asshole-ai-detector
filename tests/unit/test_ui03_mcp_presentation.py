@@ -239,3 +239,20 @@ def test_weak_evidence_uses_best_score_not_mean_confidence():
     )
     assert view.retrieval_warning(result, weak_below=0.5) is None
     assert "Weak evidence" in view.retrieval_warning(result, weak_below=0.61)
+
+
+def test_unavailable_threshold_skips_only_the_score_comparison():
+    result = RetrieveSimilarCasesOutput(
+        retrieved_cases=[make_case("sample", 0.1)],
+        neighbors_considered=1,
+        retrieval_confidence=0.1,
+        best_reranker_score=0.1,
+        disputed_share=1,
+    )
+    assert "statistics are unavailable" in view.retrieval_warning(
+        result, weak_below=None
+    )
+    empty = RetrieveSimilarCasesOutput(
+        retrieval_confidence=0, best_reranker_score=0, neighbors_considered=0
+    )
+    assert "No precedent cases" in view.retrieval_warning(empty, weak_below=None)

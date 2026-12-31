@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Protocol
 
 import yaml
@@ -16,7 +17,11 @@ from asshole_ai_detector.schemas.tools import (
     ClassifyVerdictOutput,
     RetrieveSimilarCasesOutput,
 )
-from asshole_ai_detector.ui.baseline_backend import BaselineUIError, validate_scenario
+from asshole_ai_detector.ui.baseline_backend import (
+    CONFIG_PATH,
+    BaselineUIError,
+    validate_scenario,
+)
 
 
 class MCPClient(Protocol):
@@ -206,12 +211,28 @@ class MCPAnalysisBackend:
         )
 
 
-def weak_evidence_threshold() -> float:
-    """The configured retrieval threshold, never a separate UI value."""
+def weak_evidence_threshold(config_path: Path = CONFIG_PATH) -> float:
+    """Read the configured retrieval threshold, never a default.
+
+    ``RetrievalConfig.from_yaml`` fills a missing key with its own default, so the
+    key is required here and only the range check is reused.
+    """
     try:
-        return RetrievalConfig.from_yaml().rerank_retry_threshold
-    except (OSError, AttributeError, TypeError, ValueError, yaml.YAMLError) as error:
-        raise MCPUnavailable("The retrieval configuration is invalid.") from error
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        threshold = config["rag"]["rerank_retry_threshold"]
+        return RetrievalConfig(rerank_retry_threshold=threshold).rerank_retry_threshold
+    except (
+        OSError,
+        KeyError,
+        OverflowError,  # an integer too large for a float
+        TypeError,
+        ValueError,
+        yaml.YAMLError,
+    ) as error:
+        raise MCPUnavailable(
+            "The retrieval threshold is missing or invalid in the configuration, "
+            "so low relevance scores cannot be flagged as weak evidence."
+        ) from error
 
 
 def build_local_mcp_backend() -> MCPAnalysisBackend:
