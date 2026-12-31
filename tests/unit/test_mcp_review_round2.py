@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -539,3 +540,670 @@ def test_main_exits_2_for_an_empty_config(
     monkeypatch.setattr(sys, "argv", argv)
     assert server_module.main() == 2
     assert "configuration error" in capsys.readouterr().err
+
+
+@pytest.fixture
+async def two_workers(monkeypatch):
+    # Observe when each submitted job starts without taking a worker to do it.
+    entered = []
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+
+        def observed_submit(executor, fn, *args):
+            started = threading.Event()
+            entered.append(started)
+
+            def run():
+                started.set()
+                return fn(*args)
+
+            return submit(executor or pool, run)
+
+        monkeypatch.setattr(loop, "run_in_executor", observed_submit)
+        yield pool, entered
+
+
+@pytest.mark.parametrize("before_ack", [False, True])
+async def test_cancelled_waiter_never_calls_backend(two_workers, before_ack):
+    pool, submitted = two_workers
+    started = []
+    running = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def call(request):
+        started.append(request.neutralized_scenario)
+        if len(started) == 1:
+            loop.call_soon_threadsafe(running.set)
+            release.wait(5)
+        return retrieval_output()
+
+    backend = BlockingBackend(
+        "retrieve_similar_cases", lambda: (call, None), timeout=10
+    )
+    request = tools.RetrieveSimilarCasesInput(neutralized_scenario="first")
+    first = asyncio.create_task(backend(request))
+    try:
+        await asyncio.wait_for(running.wait(), 2)
+        submitted.clear()
+        waiter = asyncio.create_task(
+            backend(request.model_copy(update={"neutralized_scenario": "cancelled"}))
+        )
+        await asyncio.sleep(0)  # Run the waiter to its first suspension.
+        for entered in submitted:
+            assert entered.wait(2)
+        assert waiter.cancel("caller cancelled")
+        if before_ack:
+            release.set()
+            # Deliberately keep this event-loop turn until workers finish.
+            pool.shutdown(wait=True)
+        with pytest.raises(asyncio.CancelledError, match="caller cancelled"):
+            await waiter
+    finally:
+        release.set()
+        await first
+        pool.shutdown(wait=True)
+    assert started == ["first"]
+
+
+async def test_cancelled_queue_cannot_starve_idle_backend(two_workers):
+    _, submitted = two_workers
+    running = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def call(request):
+        loop.call_soon_threadsafe(running.set)
+        release.wait(5)
+        return retrieval_output()
+
+    busy = BlockingBackend("busy", lambda: (call, None), timeout=10)
+    idle = BlockingBackend(
+        "idle", lambda: (lambda request: retrieval_output(), None), timeout=1
+    )
+    request = tools.RetrieveSimilarCasesInput(neutralized_scenario="x")
+    await idle(request)
+    first = asyncio.create_task(busy(request))
+    try:
+        await asyncio.wait_for(running.wait(), 2)
+        submitted.clear()
+        waiters = [asyncio.create_task(busy(request)) for _ in range(15)]
+        await asyncio.sleep(0)
+        if submitted:
+            assert submitted[0].wait(2)
+        for waiter in waiters:
+            waiter.cancel()
+        results = await asyncio.gather(*waiters, return_exceptions=True)
+        assert all(isinstance(e, asyncio.CancelledError) for e in results)
+        assert await idle(request) == retrieval_output()
+        assert len(submitted) == 1  # Only the independent call used a worker.
+    finally:
+        release.set()
+        await first
+
+
+async def test_cancelled_executor_submission_never_starts(two_workers):
+    pool, submitted = two_workers
+    calls = []
+
+    def call(request):
+        calls.append(request)
+        return retrieval_output()
+
+    backend = BlockingBackend("busy", lambda: (call, None), timeout=5)
+    request = tools.RetrieveSimilarCasesInput(neutralized_scenario="x")
+    await backend(request)
+    calls.clear()
+    submitted.clear()
+    release = threading.Event()
+    blockers = [pool.submit(release.wait, 5) for _ in range(2)]
+    try:
+        waiter = asyncio.create_task(backend(request))
+        await asyncio.sleep(0)
+        assert len(submitted) == 1 and not submitted[0].is_set()
+        assert waiter.cancel()
+    finally:
+        release.set()
+        pool.shutdown(wait=True)  # Drain the job before the task can resume.
+    assert all(job.result() for job in blockers)
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert calls == []
+
+
+@pytest.mark.parametrize("mode", ["cancel", "expire", "discard"])
+def test_unstarted_submission_releases_admission_before_executor_drains(mode):
+    seen = []
+
+    def call(request):
+        seen.append(request.neutralized_scenario)
+        return retrieval_output()
+
+    backend = BlockingBackend("shared", lambda: (call, None), timeout=1)
+    request = tools.RetrieveSimilarCasesInput(neutralized_scenario="old")
+    backend.start()
+    backend._ready.result(timeout=2)
+    release = threading.Event()
+    pool = ThreadPoolExecutor(max_workers=1)
+    blocker = pool.submit(release.wait, 5)
+    loop = asyncio.new_event_loop()
+    loop.set_default_executor(pool)
+
+    async def abandon():
+        task = asyncio.create_task(backend(request))
+        await asyncio.sleep(0)  # Submitted behind the blocker.
+        if mode == "expire":
+            with pytest.raises(ServiceTimeout):
+                await task
+        else:
+            assert task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    try:
+        backend.timeout = 0.1 if mode == "expire" else 2
+        loop.run_until_complete(abandon())
+        loop.close()
+        if mode == "discard":
+            pool.shutdown(wait=False, cancel_futures=True)
+        backend.timeout = 0.5
+        retry = request.model_copy(update={"neutralized_scenario": "retry"})
+        assert asyncio.run(backend(retry)) == retrieval_output()
+        assert not blocker.done()
+    finally:
+        loop.close()
+        release.set()
+        pool.shutdown(wait=True)
+        backend.close()
+    assert seen == ["retry"]
+    assert not backend._queue
+
+
+@pytest.mark.parametrize("mode", ["saturated", "discarded", "initializer"])
+def test_waiting_followers_retire_expired_head_on_paused_loop(mode):
+    release = threading.Event()
+    events = []
+
+    def call(request):
+        events.append(request.neutralized_scenario)
+        return retrieval_output()
+
+    def fail_initializer():
+        release.wait(5)
+        raise RuntimeError("initializer failed")
+
+    backend = BlockingBackend(
+        "shared", lambda: (call, lambda: events.append("cleanup")), timeout=0.3
+    )
+    backend.start()
+    backend._ready.result(timeout=2)
+    request = tools.RetrieveSimilarCasesInput(neutralized_scenario="old")
+
+    async def submit(pool):
+        asyncio.get_running_loop().set_default_executor(pool)
+        task = asyncio.create_task(backend(request))
+        await asyncio.sleep(0)
+        return task
+
+    async def follow(head):
+        followers = [
+            asyncio.create_task(
+                backend(request.model_copy(update={"neutralized_scenario": name}))
+            )
+            for name in ("first", "second")
+        ]
+        await asyncio.sleep(0)
+        assert len(backend._queue) == 3
+        assert head.phase.name == "SUBMITTED" and not head.expired()
+        # No more arrivals to trigger the stale-head check.
+        assert await asyncio.gather(*followers) == [retrieval_output()] * 2
+        assert head.expired() and head.phase.name == "ABANDONED"
+
+    async def collect(task):
+        with pytest.raises(ServiceTimeout):
+            await task
+
+    initializer = fail_initializer if mode == "initializer" else None
+    with (
+        asyncio.Runner() as origin,
+        ThreadPoolExecutor(max_workers=1, initializer=initializer) as pool,
+    ):
+        if mode != "initializer":
+            pool.submit(release.wait, 5)
+        try:
+            old = origin.run(submit(pool))
+            head = backend._queue[0]
+            if mode == "discarded":
+                pool.shutdown(wait=False, cancel_futures=True)
+            elif mode == "initializer":
+                release.set()
+                pool.shutdown(wait=True)
+            backend.timeout = 1.5
+            asyncio.run(follow(head))
+            assert not old.done()  # The submitting loop has remained paused.
+            release.set()
+            pool.shutdown(wait=True)  # Drain any stale work before resuming.
+            origin.run(collect(old))
+            assert not backend._queue
+        finally:
+            release.set()
+            backend.close()
+            backend.close()
+    assert events == ["first", "second", "cleanup"]
+
+
+def test_failed_executor_initializer_releases_admission():
+    def fail():
+        raise RuntimeError("initializer failed")
+
+    backend = BlockingBackend(
+        "shared", lambda: (lambda request: retrieval_output(), None), timeout=0.5
+    )
+    request = tools.RetrieveSimilarCasesInput(neutralized_scenario="x")
+
+    async def rejected():
+        asyncio.get_running_loop().set_default_executor(
+            ThreadPoolExecutor(max_workers=1, initializer=fail)
+        )
+        with pytest.raises(BackendError):
+            await backend(request)
+
+    try:
+        asyncio.run(rejected())
+        assert asyncio.run(backend(request)) == retrieval_output()
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("during_handoff", [False, True])
+def test_cancel_before_acknowledgement_unblocks_another_loop(during_handoff):
+    started = threading.Event()
+    release = threading.Event()
+    seen = []
+
+    def call(request):
+        seen.append(request.neutralized_scenario)
+        started.set()
+        release.wait(5)
+        return retrieval_output()
+
+    backend = BlockingBackend("shared", lambda: (call, None), timeout=2)
+    request = tools.RetrieveSimilarCasesInput(neutralized_scenario="first")
+
+    async def enqueue():
+        task = asyncio.create_task(
+            backend(request.model_copy(update={"neutralized_scenario": "cancelled"}))
+        )
+        await asyncio.sleep(0)
+        return task
+
+    with ThreadPoolExecutor(max_workers=1) as other_loop:
+        first = other_loop.submit(asyncio.run, backend(request))
+        assert started.wait(2)
+        loop = asyncio.new_event_loop()
+        waiter = loop.run_until_complete(enqueue())
+        try:
+            if not during_handoff:
+                assert waiter.cancel()
+            release.set()
+            first.result(timeout=2)
+            if during_handoff:
+                # The worker has scheduled a wakeup, but this loop is stopped.
+                assert waiter.cancel()
+            # Keep the cancelled task's loop stopped until a third loop finishes.
+            backend.timeout = 0.5
+            last = request.model_copy(update={"neutralized_scenario": "last"})
+            assert asyncio.run(backend(last)) == retrieval_output()
+            assert not waiter.done()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                loop.run_until_complete(waiter)
+            loop.close()
+            backend.close()
+    assert seen == ["first", "last"]
+
+
+async def test_rejected_submission_cannot_execute_later(monkeypatch):
+    seen = []
+
+    def call(request):
+        seen.append(request.neutralized_scenario)
+        return retrieval_output()
+
+    backend = BlockingBackend("shared", lambda: (call, None), timeout=2)
+    backend.start()
+    backend._ready.result(timeout=2)
+    loop = asyncio.get_running_loop()
+    request = tools.RetrieveSimilarCasesInput(neutralized_scenario="rejected")
+
+    def fail_start(thread):
+        raise RuntimeError("cannot start executor worker")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        submit = loop.run_in_executor
+        monkeypatch.setattr(
+            loop, "run_in_executor", lambda executor, fn, *args: submit(pool, fn, *args)
+        )
+        with monkeypatch.context() as patch:
+            # ThreadPoolExecutor enqueues the work item before starting its thread.
+            patch.setattr(threading.Thread, "start", fail_start)
+            with pytest.raises(BackendError):
+                await backend(request)
+        # Starting the pool again also drains the rejected work item.
+        retry = request.model_copy(update={"neutralized_scenario": "retry"})
+        assert await backend(retry) == retrieval_output()
+    backend.close()
+    assert seen == ["retry"]
+    assert not backend._queue
+
+
+async def test_cancelled_active_call_retains_admission():
+    started = []
+    running = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def call(request):
+        started.append(request.neutralized_scenario)
+        loop.call_soon_threadsafe(running.set)
+        release.wait(5)
+        return retrieval_output()
+
+    backend = BlockingBackend("busy", lambda: (call, None), timeout=5)
+    request = tools.RetrieveSimilarCasesInput(neutralized_scenario="first")
+    first = asyncio.create_task(backend(request))
+    try:
+        await asyncio.wait_for(running.wait(), 2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        backend.timeout = 0.1
+        with pytest.raises(ServiceTimeout):
+            await backend(request.model_copy(update={"neutralized_scenario": "queued"}))
+    finally:
+        release.set()
+    backend.timeout = 5
+    await backend(request.model_copy(update={"neutralized_scenario": "later"}))
+    assert started == ["first", "later"]
+
+
+async def test_loading_deadline_includes_executor_queue(two_workers):
+    pool, submitted = two_workers
+    release = threading.Event()
+
+    def load():
+        release.wait(5)
+        return lambda request: retrieval_output(), None
+
+    backend = BlockingBackend("retrieve_similar_cases", load, timeout=0.15)
+    for _ in range(2):
+        pool.submit(release.wait, 5)
+    try:
+        request = tools.RetrieveSimilarCasesInput(neutralized_scenario="x")
+        async with asyncio.timeout(0.75):
+            results = await asyncio.gather(
+                *(backend(request) for _ in range(10)), return_exceptions=True
+            )
+        assert all(
+            isinstance(e, ServiceUnavailable) and e.reason == "loading" for e in results
+        )
+        assert not submitted
+    finally:
+        release.set()
+        backend.close()
+
+
+def test_loading_across_sequential_loops():
+    release = threading.Event()
+
+    def load():
+        release.wait(5)
+        return lambda request: retrieval_output(), None
+
+    backend = BlockingBackend("loading", load, timeout=0.1)
+    request = tools.RetrieveSimilarCasesInput(neutralized_scenario="x")
+    try:
+        for _ in range(2):
+            with pytest.raises(ServiceUnavailable) as error:
+                asyncio.run(backend(request))
+            assert error.value.reason == "loading"
+        backend.timeout = 2
+        release.set()
+        assert asyncio.run(backend(request)) == retrieval_output()
+    finally:
+        release.set()
+        backend.close()
+
+
+async def test_cancelling_one_loading_waiter_preserves_readiness():
+    release = threading.Event()
+
+    def load():
+        release.wait(5)
+        return lambda request: retrieval_output(), None
+
+    backend = BlockingBackend("loading", load, timeout=2)
+    request = tools.RetrieveSimilarCasesInput(neutralized_scenario="x")
+    first = asyncio.create_task(backend(request))
+    second = asyncio.create_task(backend(request))
+    try:
+        await asyncio.sleep(0)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        release.set()
+        assert await second == retrieval_output()
+    finally:
+        release.set()
+        backend.close()
+
+
+def test_contended_backend_reusable_across_sequential_loops():
+    release = threading.Event()
+    started = threading.Event()
+    calls = []
+
+    def call(request):
+        calls.append(request.neutralized_scenario)
+        started.set()
+        release.wait(5)
+        return retrieval_output()
+
+    backend = BlockingBackend("shared", lambda: (call, None), timeout=2)
+
+    async def pair():
+        started.clear()
+        release.clear()
+        first = asyncio.create_task(
+            backend(tools.RetrieveSimilarCasesInput(neutralized_scenario="first"))
+        )
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            second = asyncio.create_task(
+                backend(tools.RetrieveSimilarCasesInput(neutralized_scenario="second"))
+            )
+            await asyncio.sleep(0)  # second must contend before first finishes
+        finally:
+            release.set()
+        assert await asyncio.gather(first, second) == [retrieval_output()] * 2
+
+    try:
+        asyncio.run(pair())
+        asyncio.run(pair())
+        assert calls == ["first", "second"] * 2
+    finally:
+        backend.close()
+
+
+async def test_simultaneous_loops_share_one_execution_slot(two_workers):
+    # Keep one worker alive on a different loop. This loop must wait for
+    # handoff without even submitting its job to the local executor.
+    _, submitted = two_workers
+    events = []
+    started = threading.Event()
+    release = threading.Event()
+
+    def call(request):
+        name = request.neutralized_scenario
+        events.append(f"start {name}")
+        if name == "first":
+            started.set()
+            release.wait(5)
+        events.append(f"finish {name}")
+        return retrieval_output()
+
+    backend = BlockingBackend("shared", lambda: (call, None), timeout=3)
+    with ThreadPoolExecutor(max_workers=1) as other_loop:
+        first = other_loop.submit(
+            asyncio.run,
+            backend(tools.RetrieveSimilarCasesInput(neutralized_scenario="first")),
+        )
+        try:
+            assert started.wait(2)
+            second = asyncio.create_task(
+                backend(tools.RetrieveSimilarCasesInput(neutralized_scenario="second"))
+            )
+            await asyncio.sleep(0)
+            assert not submitted
+            assert not second.done()
+        finally:
+            release.set()
+        assert await second == first.result(timeout=2) == retrieval_output()
+    backend.close()
+    assert events == ["start first", "finish first", "start second", "finish second"]
+
+
+@pytest.mark.parametrize("close_backend", [False, True])
+def test_worker_finishes_after_submitting_loop_closes(close_backend):
+    started = threading.Event()
+    release = threading.Event()
+    events = []
+    request = tools.RetrieveSimilarCasesInput(neutralized_scenario="x")
+
+    def call(request):
+        events.append("start")
+        started.set()
+        release.wait(5)
+        events.append("finish")
+        return retrieval_output()
+
+    backend = BlockingBackend(
+        "shared", lambda: (call, lambda: events.append("cleanup")), timeout=1
+    )
+
+    async def cancel_active():
+        task = asyncio.create_task(backend(request))
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    # asyncio.run would wait for the executor before closing the loop.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        loop = asyncio.new_event_loop()
+        loop.set_default_executor(pool)
+        try:
+            loop.run_until_complete(cancel_active())
+            loop.close()
+            if close_backend:
+                backend.close(wait_seconds=0)
+            assert events == ["start"]
+        finally:
+            loop.close()
+            release.set()
+    # Joining the pool proves worker completion without running any callbacks.
+    try:
+        if not close_backend:
+            assert asyncio.run(backend(request)) == retrieval_output()
+        else:
+            assert events == ["start", "finish", "cleanup"]
+    finally:
+        backend.close()
+        backend.close()
+    assert events == ["start", "finish"] * (1 if close_backend else 2) + ["cleanup"]
+
+
+def test_partial_startup_closes_both_backends(monkeypatch, capsys, restore_logging):
+    cleaned = []
+
+    def load():
+        return lambda request: retrieval_output(), lambda: cleaned.append("first")
+
+    first = BlockingBackend("retrieve_similar_cases", load, timeout=1)
+    second = BlockingBackend("classify_verdict", load, timeout=1)
+    original_start = threading.Thread.start
+
+    def start(thread):
+        if thread.name == "load-classify_verdict":
+            raise RuntimeError("PRIVATE STARTUP DETAIL")
+        original_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    monkeypatch.setattr(
+        server_module,
+        "build_backends",
+        lambda args: {first.name: first, second.name: second},
+    )
+    monkeypatch.setattr(sys, "argv", ["mcp-server"])
+    assert server_module.main() == 1
+    assert "PRIVATE STARTUP DETAIL" not in capsys.readouterr().err
+    assert first._closed and second._closed
+    first.close()
+    second.close()
+    assert cleaned == ["first"]
+
+
+@pytest.mark.parametrize("slow_phase", ["headers", "body"])
+async def test_incremental_remote_releases_backend_at_deadline(monkeypatch, slow_phase):
+    monkeypatch.setenv("MCP_REMOTE_TOKEN", TOKEN)
+    requests = []
+    stop = threading.Event()
+
+    class IncrementalHandler(SlowHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(self.path)
+            slow = len(requests) == 1
+            payload = json.dumps(classifier_payload()).encode()
+            try:
+                self.send_response(200)
+                if slow and slow_phase == "headers":
+                    self.flush_headers()
+                    for _ in range(50):
+                        self.wfile.write(b"X-Pulse: 1\r\n")
+                        if stop.wait(0.05):
+                            return
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if slow and slow_phase == "body":
+                    for byte in payload:
+                        self.wfile.write(bytes([byte]))
+                        if stop.wait(0.05):
+                            return
+                else:
+                    self.wfile.write(payload)
+            except OSError:
+                pass  # The expired client disconnected.
+
+    server = QuickCloseServer(("127.0.0.1", 0), IncrementalHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        loader = remote_loader(
+            f"http://127.0.0.1:{server.server_port}",
+            "classify_verdict",
+            tools.ClassifyVerdictOutput,
+            token_env="MCP_REMOTE_TOKEN",
+            timeout=5,
+        )
+        backend = BlockingBackend("classify_verdict", loader, timeout=0.4)
+        request = tools.ClassifyVerdictInput(neutralized_scenario="x")
+        with pytest.raises(ServiceTimeout):
+            await backend(request)
+        assert (await backend(request)).predicted_class == "NTA"
+        assert len(requests) == 2
+    finally:
+        stop.set()
+        await asyncio.to_thread(server.shutdown)
+        server.server_close()
